@@ -29,8 +29,13 @@ export async function upsertProfile(input: {
   // Fields the caller did not provide (`undefined`) are dropped from the
   // INSERT row entirely so onConflictDoUpdate.set sees them as absent and
   // does not write a NULL. We use coalesce(excluded.*, profiles.*) on
-  // every nullable column so an explicit null still wins, but an unset
-  // key falls back to the existing row's value.
+  // every nullable column so an unset key falls back to the existing
+  // row's value. Note that `coalesce(null, existing)` returns `existing`,
+  // so passing an explicit `null` ALSO preserves the existing value
+  // (this is the safer default for our callers, who never want to clear
+  // a previously-set name accidentally). If we ever need an explicit
+  // "clear this column" caller, switch the per-column expression to
+  // `excluded.*` for that column instead.
   const insertRow: {
     id: string;
     fullName?: string | null;

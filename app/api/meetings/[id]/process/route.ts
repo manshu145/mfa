@@ -47,6 +47,15 @@ export const dynamic = 'force-dynamic';
  * to push transcription onto a background queue (Inngest, Vercel Queue,
  * or a Supabase Edge Function) so the request returns immediately and
  * the SSE stream surfaces the eventual result. See DEPLOYMENT.md.
+ *
+ * TODO(memora): reject uploads beyond a documented audio-duration cap
+ * (e.g. 30 minutes) so users see a clear error rather than a silent 60s
+ * function timeout when a long recording exceeds the Vercel Pro budget.
+ * Implementing this requires decoding the audio container header
+ * server-side (`music-metadata` reads OGG / MP3 / WAV / M4A duration in
+ * tens of ms) and comparing against a configured cap. Documented in
+ * docs/REVIEW-RESPONSES.md as the v2 #4 deferral; the queue migration
+ * remains the proper fix and the duration cap is the interim mitigation.
  */
 export const maxDuration = 60;
 

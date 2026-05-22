@@ -16,15 +16,16 @@ import { indexDocument, type IndexDocumentResult } from './index';
  * Pure helper rather than a separate API endpoint so the meeting pipeline
  * can call it inline without an extra HTTP hop.
  *
- * Sanitisation: transcripts arrive here from two paths, both already
- * sanitised at their server-action / route boundary:
- *   - pasted transcripts: app/(app)/meetings/_actions.ts runs
- *     `sanitizeText` before insert.
- *   - Whisper output: app/api/meetings/[id]/process/route.ts runs
- *     `sanitizeText` before insert.
- * So we do not re-sanitise here. The previous in-file regex stripper
- * (`stripBasicHtml`) was redundant defense-in-depth that diverged from
- * the canonical DOMPurify allowlist.
+ * Sanitisation: transcripts arrive here from two paths. The pasted path
+ * runs `sanitizeText` (DOMPurify allowlist) at the server-action boundary
+ * in app/(app)/meetings/_actions.ts before insert. The Whisper path is
+ * different: app/api/meetings/[id]/process/route.ts cannot import
+ * `sanitizeText` directly because `isomorphic-dompurify` transitively
+ * pulls jsdom and Next.js's route bundler fails to inline jsdom's
+ * default-stylesheet.css. That route falls back to a small in-route
+ * regex stripper (`stripHtmlBasic`). Whisper output is plain text in
+ * practice and the chunker downstream re-tokenises everything, so the
+ * exposure is acceptable. We do not re-sanitise here.
  */
 
 export interface AutoIndexMeetingInput {
