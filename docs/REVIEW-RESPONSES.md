@@ -129,3 +129,188 @@ New tests added to existing files:
   the GIN index on `to_tsvector('english', content)`. The HNSW and
   GIN statements are appended manually because drizzle-kit does not
   yet emit the `USING hnsw` / `USING gin` clauses.
+
+## `2026-05-22-054120-review.md` (v2)
+
+### Summary
+
+8 new findings (no blocking; 4 important, 4 nit/possible). **6 fixed in
+code**, **2 deferred** with substantive justification (the meeting
+processing duration cap which requires audio-header decoding, and the
+HNSW + tenant-filter scaling which is a possible-only concern that
+needs production tenant data to verify).
+
+### Per-issue responses
+
+| #  | Severity  | Area                       | Status   | Commit |
+| -- | --------- | -------------------------- | -------- | ------ |
+| 1  | important | owner-on-owner deadlock    | fixed    | `fix(rbac): add transfer-ownership flow for peer owners` |
+| 2  | important | action-item linked-row dup | fixed    | `fix(meetings): dedup action items against linked rows on retry` |
+| 3  | important | streamText 5xx fallthrough | fixed    | `fix(ai): preflight provider reachability with non-streaming generateText ping` |
+| 4  | important | meeting maxDuration=60     | deferred | TODO comment + see deferral note below |
+| 5  | nit       | meeting-index doc drift    | fixed    | `docs(meeting-index): correct stale sanitisation claim and adjacent doc drift` |
+| 6  | nit       | upsertProfile null doc     | fixed    | same commit as #5 |
+| 7  | nit       | redirect case-sensitivity  | fixed    | `fix(auth): make redirect-encoding rejection case-insensitive` |
+| 8  | possible  | HNSW tenant-filter scaling | deferred | see deferral note below |
+
+### Per-issue notes
+
+#### #1 owner-on-owner deadlock (fixed)
+
+The strict `outranks` rule (rank-greater-than) is correct in spirit
+because it prevents two owners from ping-ponging each other out of the
+org, but it left a workspace with two owners with no UI path to
+demote either of them. Closed the gap with a dedicated
+`transferOwnershipAction(targetUserId)` server action backed by a
+transactional `transferOrgOwnership(orgId, fromUserId, toUserId)`
+helper in `src/db/queries/orgs.ts`. The transaction promotes the
+target to owner first, then demotes the actor to admin; an empty
+`.returning()` on either leg throws and rolls the transaction back.
+The last-owner guard is preserved by atomicity: there is always at
+least one owner before, during, and after the call. RBAC matrix
+extended with `'team.transferOwnership': 'owner'` so only an existing
+owner can initiate. Tests in `tests/team-actions.test.ts` cover:
+self-transfer rejection, non-owner actor rejection, non-member target
+rejection, the happy two-owner path (with an unrelated owner left
+untouched), single-owner path (owner count stays at 1), and the
+atomic rollback when the demotion leg fails.
+
+#### #2 action-item linked-row dup (fixed)
+
+`replaceMeetingActionItems` previously deleted only un-linked rows
+and inserted the entire batch unconditionally. A re-extraction of an
+action item whose original was already converted to a task produced
+a visible duplicate (one linked, one un-linked, same title). Now the
+transaction reads the surviving linked-row titles BEFORE the delete,
+builds a `lower(trim(title))` set, and skips any new batch row whose
+normalised title matches. Two new test cases added: case + whitespace
+variants collide; every batch row colliding produces zero inserts.
+
+#### #3 streamText 5xx fallthrough (fixed)
+
+The previous fix only caught the missing-API-key shape. Now each
+`streamText` attempt is preceded by a tiny non-streaming
+`generateText` ping (1 maxToken, 2.5s timeout) via the new
+`src/lib/ai/preflight.ts` helper. If the ping rejects (provider 5xx,
+401, network down, or our own AbortSignal timeout), the route falls
+through to the next provider cleanly without committing the data
+stream. Mid-stream failures (5xx after the first byte) are still not
+recoverable; that requires a multiplexed data stream or a
+non-streaming retry that synthesises a stream, both of which expand
+the iteration scope. The `onError` hook continues to log mid-stream
+failures for observability.
+
+The cost is one extra round-trip per chat request to the chosen
+provider. The benefit is closing a meaningful slice of the
+production gap (configured-but-unreachable provider) without taking
+on the architectural follow-up.
+
+#### #4 meeting `maxDuration=60` (DEFERRED, retryable=false)
+
+The v2 review asks for an audio-duration cap so users see a clear
+error rather than a 60s timeout. Implementing a duration cap requires
+decoding the audio container header server-side (e.g. via
+`music-metadata` for OGG / MP3 / WAV / M4A) and comparing against a
+configured ceiling. That introduces a new runtime dependency that
+must be carefully bundled by Next.js (similar to the
+`isomorphic-dompurify -> jsdom` ENOENT story we hit on the same
+route) and the meaningful win only lands once we can also tell the
+user "your N-minute file would exceed our N-minute budget", which
+needs a configurable cap surfaced through the UI as well. The
+proper fix remains the queue migration (see v1 #12 deferral); the
+duration cap is the interim mitigation that we will land alongside
+that work rather than as a one-off in this iteration.
+
+A `TODO(memora)` comment in
+`app/api/meetings/[id]/process/route.ts` records the plan inline so
+the next reader of the route picks it up.
+
+#### #5 meeting-index doc drift (fixed)
+
+The helper comment in `src/lib/rag/meeting-index.ts` claimed both
+pasted and Whisper paths sanitise via `sanitizeText` before reaching
+the indexer. Only the pasted path actually does. The Whisper path
+falls back to an in-route `stripHtmlBasic` regex stripper because
+`isomorphic-dompurify -> jsdom` cannot be bundled by Next.js's route
+compiler (jsdom's `default-stylesheet.css` is dropped on the floor).
+Comment now states the asymmetry and points at the route file.
+
+#### #6 upsertProfile "explicit null wins" doc (fixed)
+
+The doc comment said `coalesce(excluded.*, profiles.*)` lets a
+caller clear a column by passing `null`. That is wrong:
+`coalesce(null, existing)` returns `existing`, not `null`. No caller
+in the codebase relies on the broken claim, and the actual behaviour
+is the safer default for our paths (`acceptInviteAction` /
+`onboarding`), so we reworded the comment instead of changing the
+SQL. If we ever need an explicit "clear this column" call site, the
+comment notes the per-column switch to `excluded.*`.
+
+#### #7 redirect case-sensitivity (fixed)
+
+`parseSafeRedirect`'s explicit early-reject for `/%2F` and `/%5C`
+now lowercases the four-character head before comparing, so `/%2f`
+and `/%5c` (the lowercase variants browsers treat as equivalent) are
+also rejected. Test row added for the lowercase shape plus a
+mixed-case case. Note that the redirect was already unexploitable
+because the resulting URL stayed same-origin; this is a symmetry
+fix.
+
+#### #8 HNSW + tenant-filter scaling (DEFERRED, retryable=false)
+
+pgvector HNSW post-filters by WHERE clauses on versions < 0.7, so a
+small tenant in a multi-tenant table can see degraded recall once
+its row count is small relative to the global index. The mitigation
+catalogue is:
+
+  - upgrade to pgvector >= 0.7 and `SET LOCAL iterativescan = on`
+    per query (pgvector continues taking new candidates from the
+    index until the WHERE-filtered result count meets the LIMIT)
+  - per-tenant partial HNSW (`USING hnsw (embedding) WHERE org_id =
+    'X'`), which is intractable to maintain at scale
+  - reduce HNSW's post-filter penalty by raising `m` and
+    `ef_construction`, accepting larger index size
+
+None of these is the obviously-right answer until we have production
+tenant data to measure against. The retrieval test suite asserts the
+production query is `where org_id = $1 order by embedding <=> $2`
+(parameterised, distance-correct) and pins that contract; the
+recall question is empirical. Documented here so the operator
+checks it once tenant data lands.
+
+### Test count delta
+
+- Before: 16 files / 143 tests
+- After: 17 files / 157 tests (+1 file / +14 tests)
+
+New file: `tests/preflight.test.ts` (5 tests for `pingProvider`).
+
+Tests added to existing files:
+
+- `tests/action-items.test.ts`: +2 (linked-row dedup with case +
+  whitespace; every batch row collides)
+- `tests/redirect.test.ts`: +1 (lowercase `%2f` / `%5c` plus mixed
+  case)
+- `tests/team-actions.test.ts`: +6 (transferOwnershipAction matrix:
+  self, non-owner actor, non-member target, happy 2-owner, single
+  owner, atomic rollback)
+
+### Files touched
+
+- `src/db/queries/meetings.ts`: linked-row dedup in
+  `replaceMeetingActionItems`.
+- `src/db/queries/orgs.ts`: new `transferOrgOwnership` transactional
+  helper.
+- `src/db/queries/profiles.ts`: corrected `upsertProfile` doc claim.
+- `src/lib/auth/rbac.ts`: new `'team.transferOwnership'` policy entry.
+- `src/lib/security/redirect.ts`: case-insensitive `%2f` / `%5c`
+  early-reject.
+- `src/lib/ai/preflight.ts` (NEW): `pingProvider` helper.
+- `src/lib/rag/meeting-index.ts`: corrected sanitisation comment.
+- `app/(app)/team/_actions.ts`: new `transferOwnershipAction`.
+- `app/api/ai/chat/route.ts`: pre-flight ping before each
+  `streamText` attempt.
+- `app/api/meetings/[id]/process/route.ts`: TODO for audio-duration
+  cap deferral.
+- `tests/preflight.test.ts` (NEW), `tests/action-items.test.ts`,
+  `tests/redirect.test.ts`, `tests/team-actions.test.ts`.
