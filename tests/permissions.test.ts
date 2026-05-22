@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { hasRole, rankOf, type Role } from '@/src/lib/auth/permissions';
+import { hasRole, outranks, rankOf, type Role } from '@/src/lib/auth/permissions';
 
 describe('hasRole', () => {
   const roles: Role[] = ['viewer', 'member', 'admin', 'owner'];
@@ -42,5 +42,29 @@ describe('hasRole', () => {
         expect(hasRole(required, actual)).toBe(rankOf(actual) >= rankOf(required));
       }
     }
+  });
+});
+
+describe('outranks', () => {
+  it('only returns true when actor STRICTLY outranks target', () => {
+    expect(outranks('owner', 'admin')).toBe(true);
+    expect(outranks('owner', 'member')).toBe(true);
+    expect(outranks('owner', 'viewer')).toBe(true);
+    expect(outranks('admin', 'member')).toBe(true);
+    expect(outranks('admin', 'viewer')).toBe(true);
+    expect(outranks('member', 'viewer')).toBe(true);
+  });
+
+  it('refuses equal-rank moves', () => {
+    expect(outranks('owner', 'owner')).toBe(false);
+    expect(outranks('admin', 'admin')).toBe(false);
+    expect(outranks('member', 'member')).toBe(false);
+    expect(outranks('viewer', 'viewer')).toBe(false);
+  });
+
+  it('refuses promote-from-below', () => {
+    expect(outranks('admin', 'owner')).toBe(false);
+    expect(outranks('member', 'admin')).toBe(false);
+    expect(outranks('viewer', 'member')).toBe(false);
   });
 });

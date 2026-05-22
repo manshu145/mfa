@@ -102,6 +102,19 @@ export async function changeMemberRole(
   return row;
 }
 
+export async function getMemberRole(
+  orgId: string,
+  userId: string,
+): Promise<'owner' | 'admin' | 'member' | 'viewer' | null> {
+  const db = getDb();
+  const [row] = await db
+    .select({ role: organizationMembers.role })
+    .from(organizationMembers)
+    .where(and(eq(organizationMembers.orgId, orgId), eq(organizationMembers.userId, userId)))
+    .limit(1);
+  return (row?.role as 'owner' | 'admin' | 'member' | 'viewer' | undefined) ?? null;
+}
+
 export async function deleteOrganization(orgId: string) {
   const db = getDb();
   const [row] = await db.delete(organizations).where(eq(organizations.id, orgId)).returning();

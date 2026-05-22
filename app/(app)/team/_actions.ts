@@ -4,9 +4,10 @@ import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
 
 import { createInvite, revokeInvite } from '@/src/db/queries/invites';
-import { changeMemberRole, removeMember } from '@/src/db/queries/orgs';
+import { changeMemberRole, getMemberRole, removeMember } from '@/src/db/queries/orgs';
+import { countOrgMembersByRole } from '@/src/db/queries/profiles';
 import { getActiveOrgId } from '@/src/lib/auth/active-org';
-import { PermissionError } from '@/src/lib/auth/permissions';
+import { outranks, PermissionError, type Role } from '@/src/lib/auth/permissions';
 import { assertCanAction, type ActionKey } from '@/src/lib/auth/rbac';
 import { requireSessionUser } from '@/src/lib/auth/session';
 import { defaultLimiter } from '@/src/lib/security/ratelimit';
@@ -15,6 +16,7 @@ import { sanitizeText } from '@/src/lib/security/sanitize';
 interface ResolvedActor {
   userId: string;
   orgId: string;
+  role: Role;
 }
 
 async function resolveActor(
@@ -28,13 +30,15 @@ async function resolveActor(
     return { ok: false, error: 'Database is not configured.' };
   }
   if (!orgId) return { ok: false, error: 'You are not a member of any organization yet.' };
+  let role: Role;
   try {
-    await assertCanAction(user.id, orgId, actionKey);
+    const result = await assertCanAction(user.id, orgId, actionKey);
+    role = result.role;
   } catch (err) {
     if (err instanceof PermissionError) return { ok: false, error: err.message };
     return { ok: false, error: 'Permission check failed.' };
   }
-  return { ok: true, actor: { userId: user.id, orgId } };
+  return { ok: true, actor: { userId: user.id, orgId, role } };
 }
 
 export interface TeamMutationState {
@@ -114,13 +118,52 @@ export async function changeMemberRoleAction(
   if (!actor.ok) return { error: actor.error };
   const limit = await defaultLimiter.limit(`role-change:${actor.actor.userId}`);
   if (!limit.success) return { error: 'Too many requests. Slow down a moment.' };
-  // Only an existing owner can promote someone to owner.
+
+  // Acting on yourself is always rejected. Use the dedicated leave path.
+  if (idParsed.data === actor.actor.userId) {
+    return { error: 'You cannot change your own role.' };
+  }
+
+  // Look up the target member's CURRENT role so we can check rank.
+  let targetRole: Role | null = null;
+  try {
+    targetRole = await getMemberRole(actor.actor.orgId, idParsed.data);
+  } catch {
+    return { error: 'Could not look up the target member.' };
+  }
+  if (!targetRole) return { error: 'That member is not in this workspace.' };
+
+  // Strict rank rule: actor must outrank the CURRENT target role AND must
+  // outrank the NEW role they're trying to assign. Equal rank is forbidden
+  // so two admins cannot demote each other.
+  if (!outranks(actor.actor.role, targetRole)) {
+    return { error: 'You cannot change the role of a member at or above your rank.' };
+  }
   if (role === 'owner') {
-    const ownerCheck = await resolveActor('org.delete');
-    if (!ownerCheck.ok) {
+    // Promotion to owner is the ownership-handoff path: only an existing
+    // owner can grant 'owner' to anyone else.
+    if (actor.actor.role !== 'owner') {
       return { error: 'Only the workspace owner can hand off ownership.' };
     }
+  } else if (!outranks(actor.actor.role, role)) {
+    // Actor cannot grant a role at or above their own rank.
+    return { error: 'You cannot assign a role at or above your rank.' };
   }
+
+  // Last-owner guard: refuse to demote the last remaining owner so the
+  // workspace cannot be left ownerless.
+  if (targetRole === 'owner' && role !== 'owner') {
+    let owners = 0;
+    try {
+      owners = await countOrgMembersByRole(actor.actor.orgId, 'owner');
+    } catch {
+      return { error: 'Could not verify the workspace owner count.' };
+    }
+    if (owners <= 1) {
+      return { error: 'You cannot demote the last owner of the workspace.' };
+    }
+  }
+
   try {
     await changeMemberRole(actor.actor.orgId, idParsed.data, role);
     revalidatePath('/team');
@@ -140,6 +183,32 @@ export async function removeMemberAction(userId: string): Promise<TeamMutationSt
   if (idParsed.data === actor.actor.userId) {
     return { error: 'You cannot remove yourself from the workspace.' };
   }
+
+  // Same rank rule as role-change: actor must strictly outrank target.
+  let targetRole: Role | null = null;
+  try {
+    targetRole = await getMemberRole(actor.actor.orgId, idParsed.data);
+  } catch {
+    return { error: 'Could not look up the target member.' };
+  }
+  if (!targetRole) return { error: 'That member is not in this workspace.' };
+  if (!outranks(actor.actor.role, targetRole)) {
+    return { error: 'You cannot remove a member at or above your rank.' };
+  }
+
+  // Last-owner guard.
+  if (targetRole === 'owner') {
+    let owners = 0;
+    try {
+      owners = await countOrgMembersByRole(actor.actor.orgId, 'owner');
+    } catch {
+      return { error: 'Could not verify the workspace owner count.' };
+    }
+    if (owners <= 1) {
+      return { error: 'You cannot remove the last owner of the workspace.' };
+    }
+  }
+
   try {
     await removeMember(actor.actor.orgId, idParsed.data);
     revalidatePath('/team');

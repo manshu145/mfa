@@ -26,6 +26,16 @@ export function hasRole(required: Role, actual: Role): boolean {
   return ROLE_RANK[actual] >= ROLE_RANK[required];
 }
 
+/**
+ * Returns true when `actor` strictly outranks `target`. Used by the
+ * team-management actions to block an admin from demoting / removing
+ * another admin or an owner. Equal-rank moves are forbidden so two
+ * admins cannot ping-pong each other out of the org.
+ */
+export function outranks(actor: Role, target: Role): boolean {
+  return ROLE_RANK[actor] > ROLE_RANK[target];
+}
+
 export class PermissionError extends Error {
   constructor(message: string) {
     super(message);
