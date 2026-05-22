@@ -188,6 +188,64 @@ export interface NewActionItem {
   dueDate?: Date | null;
 }
 
+/**
+ * Replace the meeting's auto-generated action items with a fresh batch.
+ *
+ * Reprocessing a meeting (which the detail page can trigger any time the
+ * status reads `pending` or `summarizing`) used to call `addActionItems`
+ * unconditionally and produce duplicates. We now delete the existing
+ * un-linked rows for the meeting first and then insert the new batch in
+ * a single transaction. Rows whose `linked_task_id` is set are preserved
+ * so converting an action item to a task and reprocessing the meeting
+ * does not orphan the task or the link.
+ */
+export async function replaceMeetingActionItems(
+  orgId: string,
+  meetingId: string,
+  items: NewActionItem[],
+) {
+  const db = getDb();
+  // Validate the meeting belongs to orgId before touching any rows.
+  const owning = await db
+    .select({ id: meetings.id })
+    .from(meetings)
+    .where(and(eq(meetings.orgId, orgId), eq(meetings.id, meetingId)))
+    .limit(1);
+  if (owning.length === 0) {
+    throw new Error('Meeting not found in this organization.');
+  }
+
+  return db.transaction(async (tx) => {
+    // Drop any un-linked auto-generated rows for this meeting. Linked
+    // ones are kept so they continue to point at their task.
+    await tx
+      .delete(actionItems)
+      .where(
+        and(
+          eq(actionItems.orgId, orgId),
+          eq(actionItems.meetingId, meetingId),
+          sql`${actionItems.linkedTaskId} is null`,
+        ),
+      );
+
+    if (items.length === 0) return [];
+
+    const inserted = await tx
+      .insert(actionItems)
+      .values(
+        items.map((it) => ({
+          meetingId,
+          orgId,
+          title: it.title,
+          description: it.description ?? null,
+          dueDate: it.dueDate ?? null,
+        })),
+      )
+      .returning();
+    return inserted;
+  });
+}
+
 export async function addActionItems(
   orgId: string,
   meetingId: string,

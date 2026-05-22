@@ -9,6 +9,16 @@ import { createSupabaseServerClient } from '@/src/lib/supabase/server';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+/**
+ * Per-request budget. Vercel Hobby kills handlers at 10s, Pro at 60s.
+ * The SSE poll window MUST stay below the lowest tier we deploy to so
+ * the connection closes cleanly (with a `done` event) before the
+ * platform terminates it. The client is expected to reconnect via
+ * EventSource's automatic retry; the meeting detail page already does
+ * this. The proper fix is Supabase Realtime; this poll loop is the
+ * stop-gap. See DEPLOYMENT.md.
+ */
+export const maxDuration = 25;
 
 const idSchema = z.string().uuid();
 
@@ -18,7 +28,9 @@ interface Ctx {
 
 const TERMINAL_STATUSES = new Set(['ready', 'failed']);
 const POLL_INTERVAL_MS = 2_000;
-const MAX_DURATION_MS = 90_000;
+// Slightly under the route's `maxDuration` so we always emit a `done`
+// event before the platform kills the connection.
+const MAX_DURATION_MS = 22_000;
 
 /**
  * Server-Sent Events stream that emits a `status` event each time the

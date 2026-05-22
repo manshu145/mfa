@@ -15,6 +15,16 @@ import { indexDocument, type IndexDocumentResult } from './index';
  *
  * Pure helper rather than a separate API endpoint so the meeting pipeline
  * can call it inline without an extra HTTP hop.
+ *
+ * Sanitisation: transcripts arrive here from two paths, both already
+ * sanitised at their server-action / route boundary:
+ *   - pasted transcripts: app/(app)/meetings/_actions.ts runs
+ *     `sanitizeText` before insert.
+ *   - Whisper output: app/api/meetings/[id]/process/route.ts runs
+ *     `sanitizeText` before insert.
+ * So we do not re-sanitise here. The previous in-file regex stripper
+ * (`stripBasicHtml`) was redundant defense-in-depth that diverged from
+ * the canonical DOMPurify allowlist.
  */
 
 export interface AutoIndexMeetingInput {
@@ -31,24 +41,6 @@ export interface AutoIndexResult {
   documentId?: string;
   error?: string;
   index?: IndexDocumentResult;
-}
-
-/**
- * Lightweight HTML stripper used in place of `sanitizeText`/DOMPurify here.
- * The full sanitiser pulls in `isomorphic-dompurify` and transitively
- * `jsdom`, which Next.js's route bundler fails to bundle into the meeting
- * processing route (it tries to inline jsdom's `default-stylesheet.css`).
- * Transcripts are plain text in practice (Whisper output or
- * already-sanitised pasted input via `meetings/_actions.ts`), so a
- * regex-only strip is sufficient as defence in depth here.
- */
-function stripBasicHtml(input: string): string {
-  return input
-    .replace(/<\/?(script|style|iframe|object|embed)[^>]*>/gi, '')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&');
 }
 
 export async function autoIndexMeeting(
@@ -79,11 +71,10 @@ export async function autoIndexMeeting(
     return { status: 'failed', error: err instanceof Error ? err.message : 'create failed' };
   }
 
-  const cleanText = stripBasicHtml(input.transcriptText);
   const result = await indexDocument({
     orgId: input.orgId,
     documentId,
-    fullText: cleanText,
+    fullText: input.transcriptText,
   });
 
   if (result.status === 'ready') {

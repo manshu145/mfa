@@ -4,10 +4,10 @@ import { z } from 'zod';
 import { getDb } from '@/src/db';
 import { auditLog } from '@/src/db/schema';
 import {
-  addActionItems,
   addTranscriptSegments,
   getMeetingById,
   getTranscript,
+  replaceMeetingActionItems,
   updateMeetingStatus,
   updateMeetingSummary,
 } from '@/src/db/queries/meetings';
@@ -17,10 +17,21 @@ import { runMeetingExtract } from '@/src/lib/ai/meeting-extract';
 import { transcribeAudio } from '@/src/lib/ai/transcribe';
 import { autoIndexMeeting } from '@/src/lib/rag/meeting-index';
 import { aiLimiter } from '@/src/lib/security/ratelimit';
+import { sanitizeText } from '@/src/lib/security/sanitize';
 import { createSupabaseServerClient } from '@/src/lib/supabase/server';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+/**
+ * Max execution time. Vercel Hobby caps at 10s, Pro at 60s, Enterprise at
+ * 300s. Whisper transcription of a typical 30-minute meeting takes well
+ * over Hobby's window; production deploys must run on Pro or higher and
+ * `maxDuration` is set to the Pro ceiling here. The longer-term plan is
+ * to push transcription onto a background queue (Inngest, Vercel Queue,
+ * or a Supabase Edge Function) so the request returns immediately and
+ * the SSE stream surfaces the eventual result. See DEPLOYMENT.md.
+ */
+export const maxDuration = 60;
 
 const idSchema = z.string().uuid();
 
@@ -117,9 +128,13 @@ export async function POST(_req: NextRequest, ctx: Ctx) {
         }
         const buffer = new Uint8Array(await audioResp.arrayBuffer());
         const { text } = await transcribeAudio(buffer, { filename: 'meeting.audio' });
-        if (text.trim().length > 0) {
+        // Sanitise whisper output before persisting. Whisper occasionally
+        // injects markdown-ish formatting; we strip everything down to
+        // textContent so any HTML-shaped span never survives into the DB.
+        const cleaned = sanitizeText(text);
+        if (cleaned.trim().length > 0) {
           await addTranscriptSegments(orgId, meeting.id, [
-            { idx: 0, startMs: 0, endMs: 0, speaker: 'Speaker', text },
+            { idx: 0, startMs: 0, endMs: 0, speaker: 'Speaker', text: cleaned },
           ]);
         }
       } else {
@@ -154,18 +169,19 @@ export async function POST(_req: NextRequest, ctx: Ctx) {
       transcript,
     });
     await updateMeetingSummary(orgId, meeting.id, result.summary);
-    if (result.actionItems.length > 0) {
-      await addActionItems(
-        orgId,
-        meeting.id,
-        result.actionItems.map((it) => ({
-          title: it.title,
-          description: it.description ?? null,
-          assigneeHint: it.assigneeHint ?? null,
-          dueDate: null,
-        })),
-      );
-    }
+    // Replace existing un-linked action items for this meeting so a
+    // reprocess does not duplicate the batch. Items already converted to
+    // a task (linked_task_id set) are kept intact.
+    await replaceMeetingActionItems(
+      orgId,
+      meeting.id,
+      result.actionItems.map((it) => ({
+        title: it.title,
+        description: it.description ?? null,
+        assigneeHint: it.assigneeHint ?? null,
+        dueDate: null,
+      })),
+    );
     await updateMeetingStatus(orgId, meeting.id, 'ready');
 
     // Auto-index the transcript into the knowledge base so it is searchable

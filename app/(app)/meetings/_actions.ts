@@ -13,6 +13,7 @@ import { assertCanAccessOrg, PermissionError } from '@/src/lib/auth/permissions'
 import { requireSessionUser } from '@/src/lib/auth/session';
 import { defaultLimiter, uploadLimiter } from '@/src/lib/security/ratelimit';
 import { sanitizeText } from '@/src/lib/security/sanitize';
+import { checkAudioUpload } from '@/src/lib/security/audio-mime';
 import { createSupabaseServerClient } from '@/src/lib/supabase/server';
 import {
   addTranscriptSegments,
@@ -21,19 +22,6 @@ import {
   markActionItemDone,
   updateMeetingStatus,
 } from '@/src/db/queries/meetings';
-
-const ALLOWED_AUDIO_TYPES = new Set([
-  'audio/mpeg',
-  'audio/mp3',
-  'audio/mp4',
-  'audio/m4a',
-  'audio/x-m4a',
-  'audio/wav',
-  'audio/x-wav',
-  'audio/webm',
-]);
-
-const MAX_AUDIO_BYTES = 25 * 1024 * 1024; // 25 MB
 
 const titleSchema = z.string().min(1, 'Title is required.').max(200, 'Title is too long.');
 const transcriptSchema = z.string().max(200_000, 'Transcript is too long.').optional();
@@ -132,10 +120,16 @@ export async function createMeetingAction(
 
   let audioFile: File | null = null;
   if (file instanceof File && file.size > 0) {
-    if (file.size > MAX_AUDIO_BYTES) {
-      fieldErrors.audio = 'Audio file must be 25 MB or smaller.';
-    } else if (file.type && !ALLOWED_AUDIO_TYPES.has(file.type)) {
-      fieldErrors.audio = 'Unsupported audio format. Use mp3, m4a, wav, or webm.';
+    const check = checkAudioUpload({
+      size: file.size,
+      type: file.type,
+      name: file.name,
+    });
+    if (!check.ok) {
+      fieldErrors.audio =
+        check.reason === 'too-large'
+          ? 'Audio file must be 25 MB or smaller.'
+          : 'Unsupported audio format. Use mp3, m4a, wav, or webm.';
     } else {
       audioFile = file;
     }
