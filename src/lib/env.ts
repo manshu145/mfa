@@ -78,10 +78,18 @@ function loadEnv() {
   return parsed.data;
 }
 
-export const env = loadEnv();
+/**
+ * Server-side env type. Imports use this even on the client because
+ * NEXT_PUBLIC_* vars are inlined by Next at build time, so accessing
+ * server-only keys from a client component is a build-time error
+ * (Next will warn) rather than a runtime crash.
+ */
+export type Env = z.infer<typeof serverSchema>;
+
+export const env = loadEnv() as Env;
 
 /** Throw if a specific env var is missing. Use at feature entry points. */
-export function requireEnv<K extends keyof typeof env>(key: K): NonNullable<(typeof env)[K]> {
+export function requireEnv<K extends keyof Env>(key: K): NonNullable<Env[K]> {
   const value = env[key];
   if (value === undefined || value === null || value === "") {
     throw new Error(
@@ -89,5 +97,5 @@ export function requireEnv<K extends keyof typeof env>(key: K): NonNullable<(typ
         `Add it to .env.local (see .env.example).`,
     );
   }
-  return value as NonNullable<(typeof env)[K]>;
+  return value as NonNullable<Env[K]>;
 }
