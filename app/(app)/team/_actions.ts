@@ -4,7 +4,12 @@ import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
 
 import { createInvite, revokeInvite } from '@/src/db/queries/invites';
-import { changeMemberRole, getMemberRole, removeMember } from '@/src/db/queries/orgs';
+import {
+  changeMemberRole,
+  getMemberRole,
+  removeMember,
+  transferOrgOwnership,
+} from '@/src/db/queries/orgs';
 import { countOrgMembersByRole } from '@/src/db/queries/profiles';
 import { getActiveOrgId } from '@/src/lib/auth/active-org';
 import { outranks, PermissionError, type Role } from '@/src/lib/auth/permissions';
@@ -214,6 +219,73 @@ export async function removeMemberAction(userId: string): Promise<TeamMutationSt
     revalidatePath('/team');
   } catch {
     return { error: 'Could not remove the member.' };
+  }
+  return { ok: true };
+}
+
+/**
+ * Transfer workspace ownership from the acting owner to a target member.
+ *
+ * The strict-rank rule used by `changeMemberRoleAction` rejects equal-rank
+ * moves so two owners cannot ping-pong each other out of the org. That
+ * leaves a workspace with two or more owners with no UI path to demote
+ * either of them. This action closes the gap by handling the
+ * peer-on-peer case explicitly: it validates the actor is an owner,
+ * validates the target is a member, then atomically promotes the target
+ * to owner and demotes the actor to admin in a single transaction. Both
+ * happen or neither happens (transactional via `transferOrgOwnership`).
+ *
+ * The last-owner guard is preserved by virtue of the atomicity: there is
+ * always at least one owner before, during, and after the call. v2 #1.
+ */
+export async function transferOwnershipAction(
+  targetUserId: string,
+): Promise<TeamMutationState> {
+  const idParsed = idSchema.safeParse(targetUserId);
+  if (!idParsed.success) return { error: 'Invalid user id.' };
+  const actor = await resolveActor('team.transferOwnership');
+  if (!actor.ok) return { error: actor.error };
+  const limit = await defaultLimiter.limit(`transfer-ownership:${actor.actor.userId}`);
+  if (!limit.success) return { error: 'Too many requests. Slow down a moment.' };
+
+  // Acting on yourself is rejected. The whole point of the flow is to
+  // hand the seat to someone else.
+  if (idParsed.data === actor.actor.userId) {
+    return { error: 'You cannot transfer ownership to yourself.' };
+  }
+
+  // Only an existing owner can hand off ownership. The RBAC matrix
+  // already enforces this via 'team.transferOwnership' = 'owner', but
+  // we restate the invariant here so a future change to the matrix
+  // does not silently widen the policy.
+  if (actor.actor.role !== 'owner') {
+    return { error: 'Only the workspace owner can transfer ownership.' };
+  }
+
+  // Validate the target is a member of the org BEFORE we open the
+  // transaction. Saves a needless round-trip when the id is wrong.
+  let targetRole: Role | null = null;
+  try {
+    targetRole = await getMemberRole(actor.actor.orgId, idParsed.data);
+  } catch {
+    return { error: 'Could not look up the target member.' };
+  }
+  if (!targetRole) return { error: 'That member is not in this workspace.' };
+
+  try {
+    await transferOrgOwnership(
+      actor.actor.orgId,
+      actor.actor.userId,
+      idParsed.data,
+    );
+    revalidatePath('/team');
+  } catch (err) {
+    return {
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Could not transfer ownership.',
+    };
   }
   return { ok: true };
 }

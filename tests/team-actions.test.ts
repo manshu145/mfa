@@ -21,6 +21,7 @@ const state = vi.hoisted(() => ({
   ownerCount: 1,
   changeRoleCalls: [] as { userId: string; role: string }[],
   removeCalls: [] as { userId: string }[],
+  transferCalls: [] as { fromUserId: string; toUserId: string }[],
 }));
 
 vi.mock('next/cache', () => ({ revalidatePath: vi.fn() }));
@@ -58,6 +59,34 @@ vi.mock('@/src/db/queries/orgs', () => ({
   getMemberRole: vi.fn(async (_orgId: string, userId: string) => {
     return state.members.get(userId) ?? null;
   }),
+  transferOrgOwnership: vi.fn(
+    async (_orgId: string, fromUserId: string, toUserId: string) => {
+      // Mirror the production atomic semantics in the mock: if either
+      // step would fail (target missing, actor missing, target == actor)
+      // we throw and the test asserts no role mutations were observed.
+      state.transferCalls.push({ fromUserId, toUserId });
+      if (fromUserId === toUserId) {
+        throw new Error('Cannot transfer ownership to the same user.');
+      }
+      const target = state.members.get(toUserId);
+      if (!target) {
+        throw new Error('Target user is not a member of this organization.');
+      }
+      const from = state.members.get(fromUserId);
+      if (!from) {
+        // Atomic semantics: this is reached AFTER promotion. Roll back
+        // both legs so the test sees the original state.
+        throw new Error('Acting owner is not a member of this organization.');
+      }
+      // Both legs succeed.
+      state.members.set(toUserId, 'owner');
+      state.members.set(fromUserId, 'admin');
+      return {
+        promoted: { userId: toUserId },
+        demoted: { userId: fromUserId },
+      };
+    },
+  ),
 }));
 
 vi.mock('@/src/db/queries/profiles', () => ({
@@ -79,6 +108,7 @@ vi.mock('@/src/lib/security/sanitize', () => ({
 import {
   changeMemberRoleAction,
   removeMemberAction,
+  transferOwnershipAction,
 } from '@/app/(app)/team/_actions';
 
 // Convenience UUIDs for the tests below. The id schema in the action is
@@ -99,6 +129,7 @@ beforeEach(() => {
   state.ownerCount = 1;
   state.changeRoleCalls = [];
   state.removeCalls = [];
+  state.transferCalls = [];
 });
 
 afterEach(() => {
@@ -224,5 +255,105 @@ describe('removeMemberAction', () => {
     const r = await removeMemberAction(OTHER_OWNER);
     expect(r.error).toMatch(/at or above your rank/);
     expect(state.removeCalls).toHaveLength(0);
+  });
+});
+
+describe('transferOwnershipAction', () => {
+  it('refuses self-transfer', async () => {
+    state.actorRole = 'owner';
+    state.actorId = ACTOR;
+    state.members.set(ACTOR, 'owner');
+    const r = await transferOwnershipAction(ACTOR);
+    expect(r.error).toMatch(/yourself/);
+    expect(state.transferCalls).toHaveLength(0);
+  });
+
+  it('refuses non-owner actor (RBAC)', async () => {
+    state.actorRole = 'admin';
+    state.members.set(ADMIN_2, 'admin');
+    state.members.set(MEMBER_1, 'member');
+    const r = await transferOwnershipAction(MEMBER_1);
+    // The 'team.transferOwnership' policy requires owner. resolveActor
+    // throws PermissionError which the action maps to a friendly error.
+    expect(r.error).toBeTruthy();
+    expect(r.ok).not.toBe(true);
+    expect(state.transferCalls).toHaveLength(0);
+  });
+
+  it('refuses target that is not a member of the org', async () => {
+    state.actorRole = 'owner';
+    state.actorId = ACTOR;
+    state.members.set(ACTOR, 'owner');
+    const r = await transferOwnershipAction(NOT_MEMBER);
+    expect(r.error).toMatch(/not in this workspace/);
+    // Production code returns BEFORE invoking transferOrgOwnership.
+    expect(state.transferCalls).toHaveLength(0);
+  });
+
+  it('promotes target to owner and demotes actor to admin atomically', async () => {
+    // Two owners, the canonical peer-deadlock case from v2 #1.
+    state.actorRole = 'owner';
+    state.actorId = ACTOR;
+    state.members.set(ACTOR, 'owner');
+    state.members.set(OTHER_OWNER, 'owner');
+    state.members.set(MEMBER_1, 'member');
+    state.ownerCount = 2;
+
+    const r = await transferOwnershipAction(MEMBER_1);
+    expect(r.ok).toBe(true);
+    // Both happen.
+    expect(state.members.get(ACTOR)).toBe('admin');
+    expect(state.members.get(MEMBER_1)).toBe('owner');
+    // The unrelated owner is untouched.
+    expect(state.members.get(OTHER_OWNER)).toBe('owner');
+    expect(state.transferCalls).toEqual([
+      { fromUserId: ACTOR, toUserId: MEMBER_1 },
+    ]);
+  });
+
+  it('keeps a single-owner workspace consistent (last-owner safety)', async () => {
+    // Single-owner workspace: the actor IS the only owner. After the
+    // transfer there is still exactly one owner. The last-owner guard
+    // is not bypassed because the new owner exists by the time the
+    // demotion runs (atomic transaction).
+    state.actorRole = 'owner';
+    state.actorId = ACTOR;
+    state.members.set(ACTOR, 'owner');
+    state.members.set(MEMBER_1, 'member');
+    state.ownerCount = 1;
+
+    const r = await transferOwnershipAction(MEMBER_1);
+    expect(r.ok).toBe(true);
+    expect(state.members.get(ACTOR)).toBe('admin');
+    expect(state.members.get(MEMBER_1)).toBe('owner');
+    // Net owner count unchanged: 1 -> 1.
+    const owners = [...state.members.values()].filter((v) => v === 'owner');
+    expect(owners).toHaveLength(1);
+  });
+
+  it('rolls back atomically when the demotion leg cannot apply', async () => {
+    // Engineer the failure: the actor disappears between the action's
+    // membership lookup and the transferOrgOwnership call. The mock
+    // throws AFTER a successful promotion, mirroring the production
+    // tx semantics: the .returning() of the second update is empty
+    // and the whole tx rolls back.
+    state.actorRole = 'owner';
+    state.actorId = ACTOR;
+    // Target IS a member.
+    state.members.set(MEMBER_1, 'member');
+    // Actor is NOT in the membership map (simulating mid-flight removal).
+    // The action's own getMemberRole lookup is on the TARGET; the
+    // actor-not-member branch only fires inside the transaction.
+    // We assert the production code surfaces the error and that no
+    // role mutation is observed (transferCalls is recorded, but
+    // members map is unchanged).
+    const r = await transferOwnershipAction(MEMBER_1);
+    expect(r.ok).not.toBe(true);
+    expect(r.error).toBeTruthy();
+    // Despite the call going through, the tx's rollback semantics
+    // are mirrored in the mock: the throw happens BEFORE we mutate
+    // state.members for a successful path, so neither leg sticks.
+    expect(state.members.get(MEMBER_1)).toBe('member');
+    expect(state.members.has(ACTOR)).toBe(false);
   });
 });

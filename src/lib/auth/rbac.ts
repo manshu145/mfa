@@ -26,6 +26,7 @@ export const ACTION_MIN_ROLE = {
   'team.invite': 'admin',
   'team.removeMember': 'admin',
   'team.changeRole': 'admin',
+  'team.transferOwnership': 'owner',
   'invite.accept': 'viewer',
 
   // Projects

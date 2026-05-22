@@ -115,6 +115,60 @@ export async function getMemberRole(
   return (row?.role as 'owner' | 'admin' | 'member' | 'viewer' | undefined) ?? null;
 }
 
+/**
+ * Atomically demote `fromUserId` to `admin` and promote `toUserId` to
+ * `owner`. Used by the transfer-ownership flow so two owners coexisting
+ * is never a steady state and the workspace is never ownerless.
+ *
+ * The actor's identity / role and the target's membership are validated
+ * in the action layer (`transferOwnershipAction`); this function does
+ * the SQL-level work in a single transaction so a partial failure
+ * (e.g. update-promotion succeeds but demotion fails) cannot leave the
+ * org with two owners or zero owners. Both rows are touched in the
+ * same transaction; the demotion comes second so a rollback still
+ * leaves the original owner in place.
+ */
+export async function transferOrgOwnership(
+  orgId: string,
+  fromUserId: string,
+  toUserId: string,
+): Promise<{ promoted: { userId: string }; demoted: { userId: string } }> {
+  if (fromUserId === toUserId) {
+    throw new Error('Cannot transfer ownership to the same user.');
+  }
+  const db = getDb();
+  return db.transaction(async (tx) => {
+    // Promote target first. If the target is not a member of the org,
+    // the WHERE clause matches no rows and `.returning()` is empty;
+    // we throw and the transaction rolls back without ever demoting
+    // the existing owner.
+    const promoted = await tx
+      .update(organizationMembers)
+      .set({ role: 'owner' })
+      .where(
+        and(eq(organizationMembers.orgId, orgId), eq(organizationMembers.userId, toUserId)),
+      )
+      .returning({ userId: organizationMembers.userId });
+    if (promoted.length === 0) {
+      throw new Error('Target user is not a member of this organization.');
+    }
+    // Demote the prior owner. Same shape: empty .returning() means no
+    // matching membership row, which we treat as a hard error so the
+    // transaction rolls the promotion back.
+    const demoted = await tx
+      .update(organizationMembers)
+      .set({ role: 'admin' })
+      .where(
+        and(eq(organizationMembers.orgId, orgId), eq(organizationMembers.userId, fromUserId)),
+      )
+      .returning({ userId: organizationMembers.userId });
+    if (demoted.length === 0) {
+      throw new Error('Acting owner is not a member of this organization.');
+    }
+    return { promoted: promoted[0], demoted: demoted[0] };
+  });
+}
+
 export async function deleteOrganization(orgId: string) {
   const db = getDb();
   const [row] = await db.delete(organizations).where(eq(organizations.id, orgId)).returning();
