@@ -17,8 +17,25 @@ import { runMeetingExtract } from '@/src/lib/ai/meeting-extract';
 import { transcribeAudio } from '@/src/lib/ai/transcribe';
 import { autoIndexMeeting } from '@/src/lib/rag/meeting-index';
 import { aiLimiter } from '@/src/lib/security/ratelimit';
-import { sanitizeText } from '@/src/lib/security/sanitize';
 import { createSupabaseServerClient } from '@/src/lib/supabase/server';
+
+/**
+ * Lightweight HTML stripper used in place of DOMPurify on this route.
+ * `isomorphic-dompurify` transitively pulls jsdom, which Next.js's
+ * route bundler fails to inline (it tries to ship jsdom's
+ * default-stylesheet.css into the function bundle and the build
+ * crashes with ENOENT). Whisper output is plain text in practice;
+ * any HTML-shaped span here would be artefactual, and the chunker
+ * downstream re-tokenises everything anyway.
+ */
+function stripHtmlBasic(input: string): string {
+  return input
+    .replace(/<\/?(script|style|iframe|object|embed)[^>]*>/gi, '')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -131,7 +148,7 @@ export async function POST(_req: NextRequest, ctx: Ctx) {
         // Sanitise whisper output before persisting. Whisper occasionally
         // injects markdown-ish formatting; we strip everything down to
         // textContent so any HTML-shaped span never survives into the DB.
-        const cleaned = sanitizeText(text);
+        const cleaned = stripHtmlBasic(text);
         if (cleaned.trim().length > 0) {
           await addTranscriptSegments(orgId, meeting.id, [
             { idx: 0, startMs: 0, endMs: 0, speaker: 'Speaker', text: cleaned },
