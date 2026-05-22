@@ -153,24 +153,52 @@ export async function POST(req: NextRequest) {
     content: m.content,
   }));
 
+  // Provider pre-flight: streamText() does not throw synchronously for
+  // typical provider errors (5xx, 401, 429, timeouts) — the SDK writes
+  // those into the data stream and then closes it, so a try/catch around
+  // the stream call cannot drive the OpenAI -> Anthropic -> Groq fallback
+  // chain. We therefore short-circuit on missing API keys here (the
+  // dominant cause of fallthrough in production) and use the SDK's
+  // `onError` hook to log mid-stream errors. Catching mid-stream errors
+  // and resuming on a different provider is a follow-up that requires
+  // either a non-streaming fallback or a custom data-stream merger; the
+  // current shape is documented as the limitation.
+  const openaiAvailable = Boolean(process.env.OPENAI_API_KEY);
+  const anthropicAvailable = Boolean(process.env.ANTHROPIC_API_KEY);
+  const groqAvailable = Boolean(process.env.GROQ_API_KEY);
+
   // Try OpenAI streaming first.
-  try {
-    const result = streamText({
-      model: getOpenAI()(DEFAULT_MODELS.openai.chat),
-      system,
-      messages,
-      temperature: 0.2,
-      maxTokens: 1_200,
-    });
-    return result.toDataStreamResponse({
-      headers: {
-        'X-Memora-Citations': JSON.stringify(
-          retrieved.map((r) => ({ n: r.citation, id: r.id, documentId: r.documentId })),
-        ),
-      },
-    });
-  } catch (openaiErr) {
-    // Fall through to Anthropic.
+  if (openaiAvailable) {
+    try {
+      const result = streamText({
+        model: getOpenAI()(DEFAULT_MODELS.openai.chat),
+        system,
+        messages,
+        temperature: 0.2,
+        maxTokens: 1_200,
+        onError: (err) => {
+          // The SDK calls this on provider 5xx/auth/network errors.
+          // We can't recover into a different provider mid-stream from
+          // here without a multiplexed data stream, but we emit a
+          // structured log line so observability picks it up.
+          console.error('[chat] openai stream error', err);
+        },
+      });
+      return result.toDataStreamResponse({
+        headers: {
+          'X-Memora-Citations': JSON.stringify(
+            retrieved.map((r) => ({ n: r.citation, id: r.id, documentId: r.documentId })),
+          ),
+          'X-Memora-Provider': 'openai',
+        },
+      });
+    } catch (openaiErr) {
+      // Fall through to Anthropic.
+      console.error('[chat] openai sync error', openaiErr);
+    }
+  }
+
+  if (anthropicAvailable) {
     try {
       const result = streamText({
         model: getAnthropic()(DEFAULT_MODELS.anthropic.chat),
@@ -178,6 +206,9 @@ export async function POST(req: NextRequest) {
         messages,
         temperature: 0.2,
         maxTokens: 1_200,
+        onError: (err) => {
+          console.error('[chat] anthropic stream error', err);
+        },
       });
       return result.toDataStreamResponse({
         headers: {
@@ -188,40 +219,42 @@ export async function POST(req: NextRequest) {
         },
       });
     } catch (anthropicErr) {
-      // Final non-streaming fallback: Groq via the existing fallback chain.
-      try {
-        const { text } = await generateTextWithFallback({
-          providers: ['groq'],
-          system,
-          prompt: userQuery,
-          temperature: 0.2,
-          maxTokens: 1_200,
-        });
-        return synthesiseDataStream(text, {
-          provider: 'groq-nonstream',
-          retrieved,
-        });
-      } catch (groqErr) {
-        return NextResponse.json(
-          {
-            error: 'All AI providers failed.',
-            detail: {
-              openai: errorMessage(openaiErr),
-              anthropic: errorMessage(anthropicErr),
-              groq: errorMessage(groqErr),
-            },
-          },
-          { status: 502 },
-        );
-      }
+      console.error('[chat] anthropic sync error', anthropicErr);
     }
   }
-}
 
-function errorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  if (typeof err === 'string') return err;
-  return 'unknown error';
+  // Final non-streaming fallback: Groq via the existing fallback chain.
+  // generateText DOES throw on provider errors so the catch arm here
+  // is meaningful. If Groq is also unavailable we surface a 502.
+  if (groqAvailable) {
+    try {
+      const { text } = await generateTextWithFallback({
+        providers: ['groq'],
+        system,
+        prompt: userQuery,
+        temperature: 0.2,
+        maxTokens: 1_200,
+      });
+      return synthesiseDataStream(text, {
+        provider: 'groq-nonstream',
+        retrieved,
+      });
+    } catch (groqErr) {
+      console.error('[chat] groq fallback error', groqErr);
+    }
+  }
+
+  return NextResponse.json(
+    {
+      error: 'No AI provider is configured for this environment.',
+      detail: {
+        openai: openaiAvailable ? 'attempted' : 'no-api-key',
+        anthropic: anthropicAvailable ? 'attempted' : 'no-api-key',
+        groq: groqAvailable ? 'attempted' : 'no-api-key',
+      },
+    },
+    { status: 502 },
+  );
 }
 
 /**

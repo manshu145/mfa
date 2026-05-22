@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { useChat } from 'ai/react';
 import { Loader2, MessageSquare, Send, Sparkles } from 'lucide-react';
 
@@ -29,47 +29,46 @@ interface CitationLink {
  * `/api/ai/chat`. Citation chips parsed from `[N]` markers scroll to the
  * source chunk when clicked (anchored by `id="chunk-<id>"` rendered on the
  * document detail page).
+ *
+ * The citation header (`X-Memora-Citations`) is read from the response by
+ * passing a per-instance `fetch` to `useChat`. We deliberately do not
+ * monkey-patch `window.fetch`: that broke under React strict-mode double
+ * mount and stacked overrides when multiple chat instances rendered on
+ * the same page.
  */
 export function KnowledgeChat({
   documentId,
   heading = 'Ask your second brain',
   description = 'Ask anything indexed in your knowledge base. Memora cites every claim.',
 }: KnowledgeChatProps) {
-  const { messages, input, handleInputChange, handleSubmit, isLoading, error } = useChat({
-    api: '/api/ai/chat',
-    body: documentId ? { documentId } : undefined,
-  });
-
   // Pulled from the `X-Memora-Citations` response header. We refresh after
   // each turn so the [N] markers always map to the most recent retrieval.
   const [citations, setCitations] = useState<CitationLink[]>([]);
-  const fetchOnceRef = useRef(false);
 
-  useEffect(() => {
-    if (fetchOnceRef.current) return;
-    fetchOnceRef.current = true;
-    // The fetch interceptor stays scoped to this chat instance.
-    const orig = window.fetch;
-    window.fetch = async (input, init) => {
-      const response = await orig(input, init);
+  // useChat's `fetch` option scopes the interception to this hook only.
+  // We forward to the global fetch and read the header off the response.
+  const scopedFetch = useCallback(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await fetch(input, init);
       try {
-        const url = typeof input === 'string' ? input : (input as Request).url;
-        if (url && url.includes('/api/ai/chat')) {
-          const header = response.headers.get('X-Memora-Citations');
-          if (header) {
-            const parsed = JSON.parse(header) as CitationLink[];
-            setCitations(parsed);
-          }
+        const header = response.headers.get('X-Memora-Citations');
+        if (header) {
+          const parsed = JSON.parse(header) as CitationLink[];
+          setCitations(parsed);
         }
       } catch {
-        // Ignore citation parse errors.
+        // Ignore citation parse errors; the chat itself still streams.
       }
       return response;
-    };
-    return () => {
-      window.fetch = orig;
-    };
-  }, []);
+    },
+    [],
+  );
+
+  const { messages, input, handleInputChange, handleSubmit, isLoading, error } = useChat({
+    api: '/api/ai/chat',
+    body: documentId ? { documentId } : undefined,
+    fetch: scopedFetch,
+  });
 
   const renderedMessages = useMemo(
     () =>
