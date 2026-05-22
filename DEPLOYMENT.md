@@ -48,16 +48,19 @@ Then apply the SQL files in order. The connection string is in the Supabase dash
 export DATABASE_URL='postgres://postgres:${DB_PASSWORD}@db.${PROJECT_REF}.supabase.co:5432/postgres'
 psql "$DATABASE_URL" -f drizzle/0000_overrated_multiple_man.sql
 psql "$DATABASE_URL" -f drizzle/0001_huge_mister_fear.sql
+psql "$DATABASE_URL" -f drizzle/0002_great_korvac.sql
+psql "$DATABASE_URL" -f drizzle/0003_parched_doomsday.sql
 ```
+
+Migration `0002` converts the invites unique constraint to a partial unique on `status='pending'` so a workspace can re-invite an email whose prior invite was accepted or revoked. Migration `0003` adds the b-tree, HNSW (pgvector cosine) and GIN (English tsvector) indexes that the production read paths depend on. The HNSW index requires `pgvector >= 0.5`; if the version on your Supabase project is older, run `ALTER EXTENSION vector UPDATE;` first.
 
 If you prefer the SQL editor, paste each file's contents into "SQL Editor" -> "New query" and run them in numeric order.
 
-**2.4 Create the Storage buckets.** In "Storage" -> "Create new bucket":
+**2.4 Create the Storage bucket.** In "Storage" -> "Create new bucket":
 
 - Bucket name: `meetings`. Public: **off**. File size limit: 25 MB. Allowed MIME types: `audio/*`.
-- Bucket name: `documents`. Public: **off**. File size limit: 5 MB. Allowed MIME types: `text/plain, text/markdown`.
 
-Memora generates short-lived signed URLs for every read; raw object paths never leak to the browser.
+Memora generates short-lived signed URLs for every read; raw object paths never leak to the browser. Knowledge-base documents are stored in Postgres (`knowledge_documents` and `knowledge_chunks` tables) rather than Storage; there is no `documents` bucket to create.
 
 **2.5 Configure Auth providers.** In "Authentication" -> "Providers":
 
@@ -193,14 +196,14 @@ Memora is built so the cheap path is the default and the expensive path is opt-i
 - Anthropic: $0 to $15 per month. Only fires on OpenAI fallthrough.
 - Groq: under $5 per month. Daily summaries and chat fallback only.
 - Supabase: free tier covers a 10-user pilot. Move to Pro ($25 per month) before turning on production cron jobs and email auth at scale.
-- Vercel: Hobby is fine for an internal launch. Pro ($20 per month) lets you keep the cron job and gives you the bandwidth headroom Memora's streaming responses chew through.
+- Vercel: **Pro is recommended for production**. Hobby caps function execution at 10s, which is below the latency of Whisper transcription on a typical 30-minute meeting. The `/api/meetings/[id]/process` route declares `export const maxDuration = 60` (Vercel Pro's ceiling); for longer meetings or higher volumes you should move transcription onto a background queue (Inngest, Vercel Queue, or a Supabase Edge Function) and have the SSE stream surface the eventual result. The SSE poll route declares `maxDuration = 25` (under Hobby's 25s ceiling) so it works on every tier; the meeting detail page's EventSource auto-reconnects across the gap.
 - Upstash: free tier is plenty for the rate limiter's traffic.
 
 If a single provider key is missing, the chain skips that provider silently. If **all** providers for a given call type are missing, the route returns a 502 with a structured error body so you can see exactly which providers were tried.
 
 ## 9. Troubleshooting
 
-**`relation "knowledge_chunks" does not exist`** at boot. The migrations did not run, or they ran against a different database. Re-check `DATABASE_URL` in Vercel and re-run `psql "$DATABASE_URL" -f drizzle/0000_overrated_multiple_man.sql`.
+**`relation "knowledge_chunks" does not exist`** at boot. The migrations did not run, or they ran against a different database. Re-check `DATABASE_URL` in Vercel and re-run all four migration files in order (`0000` ... `0003`).
 
 **`extension "vector" does not exist`**. The `pgvector` extension is not enabled. In the Supabase dashboard go to "Database" -> "Extensions" and toggle `vector` on. Then re-run the first migration; it has `CREATE EXTENSION IF NOT EXISTS vector` at the top.
 
