@@ -159,11 +159,14 @@ Database access from server contexts uses the Supabase service role through Driz
 
 ## 7. Security
 
-- **Rate limiting** on auth, AI, and upload routes via `@upstash/ratelimit`, with an in-memory limiter fallback so local dev and offline CI builds still pass.
-- **Input sanitization** via `isomorphic-dompurify` on any user-supplied HTML or markdown that we render.
+- **Rate limiting** on auth, AI, and upload routes via `@upstash/ratelimit`, with an in-memory limiter fallback so local dev and offline CI builds still pass. Every mutating server action and every POST/PUT/PATCH/DELETE route handler under `app/api/**` calls one of the named limiters (`authLimiter`, `aiLimiter`, `uploadLimiter`, `defaultLimiter`); the audit lives in `docs/REVIEWS.md` under FEAT-006.
+- **Input sanitization, persist-time vs render-time.** Memora handles two distinct kinds of user-supplied text and applies sanitisation at different points for each:
+  - **User-pasted text and form inputs are sanitised at persist time** via `sanitizeText` in `src/lib/security/sanitize.ts` (a DOMPurify wrapper). This covers task titles and descriptions, project names and descriptions, knowledge document titles and bodies, meeting titles, pasted transcripts, invite emails, and onboarding workspace names. The string written to Postgres is already safe to render anywhere, so we never have to remember to sanitise on read.
+  - **AI-generated markdown is sanitised at render time, not persist time.** Meeting summaries, daily-summary digests, and chat completions are stored verbatim so we keep an exact audit trail of what the model produced. Whenever those strings are rendered as HTML (markdown to HTML), the rendering surface runs them through `sanitizeHtml` immediately before injecting. Persisting the raw model output preserves provenance, lets us re-render with a different markdown pipeline later, and keeps prompt-injection forensics readable.
+  - **Programmatic UUIDs and enum values are validated by Zod**, never sanitised; sanitisation would mask invalid input rather than reject it.
 - **Signed Supabase Storage URLs** for audio and document uploads; raw object paths never leak to the browser.
 - **CSRF protection** via SameSite=Lax cookies plus Origin checks on POST handlers.
-- **CSP and security headers** set in `next.config.ts` (frame-ancestors, base-uri, etc.).
+- **CSP and security headers** set in `next.config.ts`. The CSP allow-list pulls the Supabase host from `NEXT_PUBLIC_SUPABASE_URL` (with a `*.supabase.co` fallback) and explicitly lists the three AI provider hosts (`api.openai.com`, `api.anthropic.com`, `api.groq.com`) under `connect-src`. Realtime websockets land under the matching `wss://` origin. `script-src` allows `'unsafe-eval'` only in development (Next HMR); production drops it. `style-src` keeps `'unsafe-inline'` because Tailwind v4 + shadcn/ui inject inline styles for CSS variables and animations. `frame-ancestors 'none'` plus `X-Frame-Options: DENY` prevent click-jacking on legacy and modern browsers alike. Strict-Transport-Security pins HTTPS for two years and is preload-eligible.
 - **Secrets only on the server.** The Supabase service role key, AI provider keys, and Upstash credentials are server-only env vars; client code uses `NEXT_PUBLIC_*` for the anon key and project URL only.
 - **Server-side RBAC** enforced before every database mutation, with Postgres RLS as defense in depth.
 

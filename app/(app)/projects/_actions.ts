@@ -129,6 +129,8 @@ export async function archiveProjectAction(projectId: string): Promise<ProjectMu
   if (!idParsed.success) return { error: 'Invalid project id.' };
   const actor = await resolveActor('project.archive');
   if (!actor.ok) return { error: actor.error };
+  const limit = await defaultLimiter.limit(`project-archive:${actor.actor.userId}`);
+  if (!limit.success) return { error: 'Too many requests.' };
   try {
     await archiveProject(actor.actor.orgId, idParsed.data);
     revalidatePath('/projects');
@@ -143,6 +145,8 @@ export async function unarchiveProjectAction(projectId: string): Promise<Project
   if (!idParsed.success) return { error: 'Invalid project id.' };
   const actor = await resolveActor('project.archive');
   if (!actor.ok) return { error: actor.error };
+  const limit = await defaultLimiter.limit(`project-unarchive:${actor.actor.userId}`);
+  if (!limit.success) return { error: 'Too many requests.' };
   try {
     await unarchiveProject(actor.actor.orgId, idParsed.data);
     revalidatePath('/projects');
@@ -157,6 +161,8 @@ export async function deleteProjectAction(projectId: string): Promise<ProjectMut
   if (!idParsed.success) return { error: 'Invalid project id.' };
   const actor = await resolveActor('project.delete');
   if (!actor.ok) return { error: actor.error };
+  const limit = await defaultLimiter.limit(`project-delete:${actor.actor.userId}`);
+  if (!limit.success) return { error: 'Too many requests.' };
   try {
     await deleteProject(actor.actor.orgId, idParsed.data);
     revalidatePath('/projects');

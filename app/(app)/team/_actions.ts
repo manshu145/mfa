@@ -93,6 +93,8 @@ export async function revokeInviteAction(inviteId: string): Promise<TeamMutation
   if (!idParsed.success) return { error: 'Invalid invite id.' };
   const actor = await resolveActor('team.invite');
   if (!actor.ok) return { error: actor.error };
+  const limit = await defaultLimiter.limit(`invite-revoke:${actor.actor.userId}`);
+  if (!limit.success) return { error: 'Too many requests. Slow down a moment.' };
   try {
     await revokeInvite(actor.actor.orgId, idParsed.data);
     revalidatePath('/team');
@@ -110,6 +112,8 @@ export async function changeMemberRoleAction(
   if (!idParsed.success) return { error: 'Invalid user id.' };
   const actor = await resolveActor('team.changeRole');
   if (!actor.ok) return { error: actor.error };
+  const limit = await defaultLimiter.limit(`role-change:${actor.actor.userId}`);
+  if (!limit.success) return { error: 'Too many requests. Slow down a moment.' };
   // Only an existing owner can promote someone to owner.
   if (role === 'owner') {
     const ownerCheck = await resolveActor('org.delete');
@@ -131,6 +135,8 @@ export async function removeMemberAction(userId: string): Promise<TeamMutationSt
   if (!idParsed.success) return { error: 'Invalid user id.' };
   const actor = await resolveActor('team.removeMember');
   if (!actor.ok) return { error: actor.error };
+  const limit = await defaultLimiter.limit(`member-remove:${actor.actor.userId}`);
+  if (!limit.success) return { error: 'Too many requests. Slow down a moment.' };
   if (idParsed.data === actor.actor.userId) {
     return { error: 'You cannot remove yourself from the workspace.' };
   }

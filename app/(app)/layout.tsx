@@ -29,10 +29,18 @@ export default async function AppLayout({ children }: { children: React.ReactNod
 
   return (
     <div className="flex min-h-screen">
+      <a
+        href="#main-content"
+        className="sr-only z-50 rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground focus:not-sr-only focus:fixed focus:left-4 focus:top-4"
+      >
+        Skip to main content
+      </a>
       <AppSidebar />
       <div className="flex min-w-0 flex-1 flex-col">
         <AppTopbar email={user.email ?? 'unknown'} fullName={fullName} />
-        <main className="flex-1 px-6 py-8">{children}</main>
+        <main id="main-content" className="flex-1 px-6 py-8">
+          {children}
+        </main>
       </div>
     </div>
   );

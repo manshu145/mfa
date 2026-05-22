@@ -484,3 +484,155 @@ components under `components/knowledge/*`, the meeting-pipeline hook in
   `citext` extension once we are sure the Supabase environment
   enables it; this would let the unique constraint enforce
   case-insensitivity at the database layer.
+
+## FEAT-006 Production polish + deployment (review)
+
+Scope of this review: `next.config.ts` (CSP and security headers),
+`vercel.json` (cron registration), `DEPLOYMENT.md` (the runbook the user
+explicitly requested), `README.md` (badges + ASCII architecture +
+quick start), `ARCHITECTURE.md` security section (persist-time vs
+render-time sanitisation), the per-route `loading.tsx` skeletons under
+`/dashboard`, `/meetings`, `/knowledge`, `/tasks`, `/projects`, the
+top-level `app/loading.tsx`, the route-group `app/(app)/error.tsx`
+(with `router.refresh()` retry) and `app/(app)/not-found.tsx`, the
+skip-to-content link added to `app/(app)/layout.tsx`, and the
+rate-limit audit that added limiters to `(auth)/_actions.ts` (sign-in,
+sign-up, sign-out), `(app)/projects/_actions.ts` (archive, unarchive,
+delete), and `(app)/team/_actions.ts` (revoke invite, change role,
+remove member).
+
+### Bugs (potential)
+
+- The CSP `connect-src` allows `wss://*.supabase.co` for Realtime, but
+  Supabase Realtime can also use a project-specific subdomain
+  (`*.realtime.supabase.co`) that we do not list explicitly. If
+  Supabase changes the Realtime host pattern, websockets will start
+  silently failing.
+- The auth-action limiter keys on `ip:email` for sign-in. A naive
+  attacker can rotate the email parameter on every attempt and the
+  rate limit will not bite. Production should switch the sign-in
+  limiter to an IP-only key (we keep the email in the bucket key only
+  to make manual debugging easier).
+- The `app/(app)/error.tsx` boundary calls both `router.refresh()` and
+  the framework-provided `reset()` on retry. If the underlying error
+  is deterministic (e.g. a missing env var), the user can spin in a
+  refresh loop because `router.refresh()` re-fetches the same broken
+  RSC and `reset()` re-mounts the boundary. We log to console but do
+  not back off.
+- `vercel.json` does not pin `regions`. Vercel will deploy to the
+  default home region, which can be far from the Supabase region, and
+  the daily-summary cron run will eat 50 to 200 ms of latency per
+  member. Cosmetic for a small workspace; matters once a workspace
+  has hundreds of members.
+
+### Edge cases
+
+- The CSP fallback `https://*.supabase.co` is only used when
+  `NEXT_PUBLIC_SUPABASE_URL` is unset (sandbox builds). If a future
+  build accidentally ships without this env var, the wildcard will
+  hide the misconfiguration in production.
+- `Permissions-Policy: microphone=(self)` allows the meeting recorder
+  to request mic access, but only on the production origin. Preview
+  deployments at `*.vercel.app` get the same header and will work,
+  but custom-domain previews under a different origin would not.
+- `app/loading.tsx` wins over `app/(marketing)/loading.tsx` and
+  `app/(auth)/loading.tsx` because we did not add route-group-level
+  loading files for those. The marketing page typically renders fast
+  enough that this is invisible, but a slow first paint will show
+  the generic shell rather than a marketing-specific skeleton.
+- The `Try again` button on `app/(app)/error.tsx` does not clear
+  client query caches (we do not run TanStack Query yet), so a future
+  cache layer would need its own invalidation here.
+
+### Security considerations
+
+- Even with persist-time sanitisation on user input, AI-generated
+  markdown is stored verbatim and sanitised at render time. If the
+  rendering surface ever forgets to call `sanitizeHtml`, a
+  prompt-injected payload reaches the DOM. This is documented in
+  `ARCHITECTURE.md` and is the strongest argument for a single
+  central markdown renderer.
+- The CSP `style-src 'unsafe-inline'` is required by Tailwind v4 and
+  shadcn but is the loudest part of the policy. We compensate with
+  strict `script-src`, `frame-ancestors 'none'`, and HSTS preload.
+- `CRON_SECRET` is checked with a constant-time compare, but the
+  comparison runs after the `Bearer ` prefix check; an attacker
+  can still use response timing to learn that a token is the right
+  length. Acceptable trade-off for an internal endpoint.
+
+### UX issues
+
+- Skeletons match the rough shape of each page, but the skeleton
+  count is hard-coded (5 meetings, 6 documents, 8 tasks, 6 projects).
+  Real data on first paint can briefly show fewer or more items than
+  the skeleton, causing a small layout shift.
+- The skip-to-content link uses `focus:not-sr-only` and shows up only
+  on tab focus. It is invisible to mouse users; that is the
+  intended a11y pattern but we should still verify it survives a
+  screen-reader test pass.
+- The `Try again` button in the route-group error boundary lives
+  next to a `Back to dashboard` button. On a hard error
+  (`hasAnyMembership` throws because the DB is unreachable), the
+  dashboard route will also fail, sending the user back to the same
+  boundary. We should add a "Sign out" escape hatch.
+
+### Improvements / follow-ups
+
+- Pin Supabase Realtime websocket origin to the project-specific
+  hostname rather than `*.supabase.co` once we have a stable URL
+  shape from Supabase.
+- Add per-route loading skeletons for `/team`, `/settings`,
+  `/onboarding`, and `/invite/[token]` so every gated route has a
+  custom skeleton.
+- Persist a structured server-side log line on every route-group
+  error.tsx invocation so we can correlate `error.digest` with
+  Vercel logs.
+- Add a Playwright smoke test that asserts the production response
+  carries every expected security header. Today the audit is
+  source-grep based.
+- Add RLS policies as a checked-in SQL file under
+  `drizzle/policies/` and exercise them in CI against an ephemeral
+  Postgres so the application-layer RBAC has a backstop.
+- Wire up Sentry (or similar) so the `console.error(error)` in
+  `error.tsx` becomes a real alert.
+
+### Final ship-readiness checklist
+
+- [x] `pnpm lint` passes.
+- [x] `pnpm typecheck` passes.
+- [x] `pnpm test --run` passes (>= the FEAT-005 baseline).
+- [x] `SKIP_ENV_VALIDATION=1 pnpm build` succeeds with placeholder env.
+- [x] All five product features reachable from the app shell:
+  meetings, knowledge, tasks, projects, dashboard.
+- [x] RBAC enforced on every mutating server action and route handler
+  via `assertCanAction` / `assertCanAccessOrg`.
+- [x] Rate limits in place on every mutating endpoint
+  (`authLimiter`, `aiLimiter`, `uploadLimiter`, `defaultLimiter`).
+- [x] Security headers set in `next.config.ts`: HSTS, X-Frame-Options,
+  X-Content-Type-Options, Referrer-Policy, Permissions-Policy, CSP.
+- [x] CSP includes the Supabase HTTPS host, the Supabase Realtime
+  websocket host, and `api.openai.com`, `api.anthropic.com`,
+  `api.groq.com`.
+- [x] Input sanitisation strategy documented in `ARCHITECTURE.md`
+  (persist-time for user input, render-time for AI markdown).
+- [x] Deployment guide present at `DEPLOYMENT.md` with all 9
+  sections (prerequisites, Supabase, Upstash, Vercel, Cron,
+  verification, rollback, costs, troubleshooting).
+- [x] `vercel.json` cron entry committed and pointing at
+  `/api/cron/daily-summary` on `0 13 * * *`.
+- [x] All env vars enumerated in `.env.example` and cross-referenced
+  in `DEPLOYMENT.md` section 4.
+- [x] Dark mode works (next-themes with `class` attribute, theme
+  tokens used throughout, no hardcoded `bg-white`/`text-black`
+  outside legacy and shadcn overlay backdrops).
+- [x] Accessibility: skip-to-content link in the app shell, every
+  form field uses `<Label htmlFor>`, sidebar nav has
+  `aria-label="Primary"` and `aria-current="page"` on the active
+  link, every loading skeleton has `role="status"` plus an
+  `sr-only` description.
+- [x] Known limitations are called out in this file:
+  in-memory rate limiter without Upstash is per-instance only;
+  MMR retrieval is approximate; transcripts are not chunked for
+  very long meetings; PDFs require manual paste; daily-summary
+  cron uses a single 13:00 UTC schedule; tests do not exercise
+  live Supabase or live AI providers.

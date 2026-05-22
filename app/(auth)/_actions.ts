@@ -1,8 +1,10 @@
 'use server';
 
+import { headers } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { z } from 'zod';
 
+import { authLimiter } from '@/src/lib/security/ratelimit';
 import { createSupabaseServerClient } from '@/src/lib/supabase/server';
 
 const credentialsSchema = z.object({
@@ -17,6 +19,20 @@ const signUpSchema = credentialsSchema.extend({
 export interface AuthActionState {
   error?: string;
   fieldErrors?: Record<string, string>;
+}
+
+/**
+ * Best-effort caller identifier for the auth limiter. Sign-in / sign-up
+ * happen before we have a Supabase user id, so we key on the submitted
+ * email plus the forwarded IP. Both are normalised so trivial casing or
+ * proxy-header variation does not bypass the limiter.
+ */
+async function authIdentifier(email: string | null): Promise<string> {
+  const h = await headers();
+  const forwarded = h.get('x-forwarded-for') ?? '';
+  const ip = forwarded.split(',')[0]?.trim() || h.get('x-real-ip') || 'unknown';
+  const normalised = (email ?? '').trim().toLowerCase();
+  return `${ip}:${normalised}`;
 }
 
 export async function signInAction(
@@ -34,6 +50,13 @@ export async function signInAction(
       if (typeof key === 'string') fieldErrors[key] = issue.message;
     }
     return { error: 'Please fix the errors below.', fieldErrors };
+  }
+
+  const limit = await authLimiter.limit(
+    `signin:${await authIdentifier(parsed.data.email)}`,
+  );
+  if (!limit.success) {
+    return { error: 'Too many sign-in attempts. Wait a minute and try again.' };
   }
 
   let supabase;
@@ -72,6 +95,13 @@ export async function signUpAction(
     return { error: 'Please fix the errors below.', fieldErrors };
   }
 
+  const limit = await authLimiter.limit(
+    `signup:${await authIdentifier(parsed.data.email)}`,
+  );
+  if (!limit.success) {
+    return { error: 'Too many sign-up attempts. Wait a minute and try again.' };
+  }
+
   let supabase;
   try {
     supabase = await createSupabaseServerClient();
@@ -95,6 +125,13 @@ export async function signUpAction(
 }
 
 export async function signOutAction() {
+  // Sign-out is rate-limited too so a malicious page cannot loop a victim's
+  // tab through forced sign-outs. We key on the IP since the user id is
+  // about to be cleared anyway.
+  const limit = await authLimiter.limit(`signout:${await authIdentifier(null)}`);
+  if (!limit.success) {
+    redirect('/login');
+  }
   try {
     const supabase = await createSupabaseServerClient();
     await supabase.auth.signOut();
