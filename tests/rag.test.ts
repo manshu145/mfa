@@ -2,10 +2,22 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { approxTokens, chunkText } from '@/src/lib/rag/chunk';
 import {
+  buildFtsRetrieveQuery,
   buildHybridSqlPlan,
   buildRetrieveSqlPlan,
+  buildVectorRetrieveQuery,
   vectorLiteral,
 } from '@/src/lib/rag/retrieve';
+import { PgDialect } from 'drizzle-orm/pg-core';
+
+// Drizzle SQL fragments do not expose `.toSQL()` directly; the dialect
+// renders them. The PG dialect is what the runtime uses (postgres-js
+// driver), so this is the same renderer the production code goes through.
+const pgDialect = new PgDialect();
+function renderSql(query: { getSQL: () => unknown } | unknown) {
+  // The PgDialect's sqlToQuery accepts a SQL fragment.
+  return pgDialect.sqlToQuery(query as never);
+}
 import {
   buildKnowledgeChatSystemPrompt,
   type ChatRetrievedChunk,
@@ -157,6 +169,66 @@ describe('buildHybridSqlPlan', () => {
     // The user's query string must be a parameter, never concatenated.
     expect(plan.text).not.toContain('memora rag');
     expect(plan.values).toContain('memora rag');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Production retrieval SQL (consumed by retrieveTopK / hybridRetrieve)       */
+/* These use Drizzle's .toSQL() so the tests assert the EXACT query the
+   runtime sends to Postgres. A regression in the production query (missed
+   org_id filter, swapped distance operator, missing parameter binding)
+   surfaces as a test failure here.                                          */
+/* -------------------------------------------------------------------------- */
+
+describe('buildVectorRetrieveQuery (production runtime)', () => {
+  const orgId = '00000000-0000-0000-0000-000000000abc';
+  const embedding = Array.from({ length: 1536 }, (_, i) => i / 1536);
+
+  it('renders a parameterised query with org_id, k, and the <=> operator', () => {
+    const q = buildVectorRetrieveQuery({ orgId, embedding, k: 8 });
+    const { sql, params } = renderSql(q);
+    expect(sql).toMatch(/where org_id =/);
+    expect(sql).toContain('<=>');
+    expect(sql).toContain('::vector(1536)');
+    expect(sql).toMatch(/order by embedding <=>/i);
+    // orgId, k and the vector literal travel as parameters, never inlined.
+    expect(sql).not.toContain(orgId);
+    expect(params).toContain(orgId);
+    expect(params).toContain(8);
+    expect(params).toContain(vectorLiteral(embedding));
+  });
+
+  it('appends the document_id filter as a parameterised fragment', () => {
+    const docId = '11111111-1111-1111-1111-111111111111';
+    const q = buildVectorRetrieveQuery({ orgId, embedding, k: 4, documentId: docId });
+    const { sql, params } = renderSql(q);
+    expect(sql).toMatch(/and document_id =/);
+    expect(sql).not.toContain(docId);
+    expect(params).toContain(docId);
+  });
+});
+
+describe('buildFtsRetrieveQuery (production runtime)', () => {
+  const orgId = '00000000-0000-0000-0000-000000000abc';
+
+  it('uses websearch_to_tsquery and parameterises the user query', () => {
+    const q = buildFtsRetrieveQuery({ orgId, query: 'memora rag', k: 6 });
+    const { sql, params } = renderSql(q);
+    expect(sql).toContain('websearch_to_tsquery');
+    expect(sql).toContain('to_tsvector');
+    expect(sql).toMatch(/where org_id =/);
+    // The query string MUST be a parameter, never concatenated (SQL
+    // injection guard); orgId must also be a parameter.
+    expect(sql).not.toContain('memora rag');
+    expect(sql).not.toContain(orgId);
+    expect(params).toContain('memora rag');
+    expect(params).toContain(orgId);
+  });
+
+  it('still parameterises orgId when no document filter is supplied', () => {
+    const q = buildFtsRetrieveQuery({ orgId, query: 'x', k: 1 });
+    const { sql } = renderSql(q);
+    expect(sql).not.toContain(orgId);
   });
 });
 
