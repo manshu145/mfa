@@ -1,0 +1,179 @@
+import { NextResponse, type NextRequest } from 'next/server';
+import { z } from 'zod';
+
+import { getDb } from '@/src/db';
+import { auditLog } from '@/src/db/schema';
+import {
+  addActionItems,
+  addTranscriptSegments,
+  getMeetingById,
+  getTranscript,
+  updateMeetingStatus,
+  updateMeetingSummary,
+} from '@/src/db/queries/meetings';
+import { getActiveOrgId } from '@/src/lib/auth/active-org';
+import { assertCanAccessOrg, PermissionError } from '@/src/lib/auth/permissions';
+import { runMeetingExtract } from '@/src/lib/ai/meeting-extract';
+import { transcribeAudio } from '@/src/lib/ai/transcribe';
+import { aiLimiter } from '@/src/lib/security/ratelimit';
+import { createSupabaseServerClient } from '@/src/lib/supabase/server';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+const idSchema = z.string().uuid();
+
+interface Ctx {
+  params: Promise<{ id: string }>;
+}
+
+async function recordAudit(orgId: string | null, userId: string | null, error: unknown) {
+  try {
+    const db = getDb();
+    await db.insert(auditLog).values({
+      orgId: orgId ?? null,
+      userId: userId ?? null,
+      action: 'meeting.process.failed',
+      targetType: 'meeting',
+      metadata: {
+        message: error instanceof Error ? error.message : String(error),
+      },
+    });
+  } catch {
+    // Logging is best-effort; never let it mask the original error.
+  }
+}
+
+export async function POST(_req: NextRequest, ctx: Ctx) {
+  const { id: rawId } = await ctx.params;
+  const parsedId = idSchema.safeParse(rawId);
+  if (!parsedId.success) {
+    return NextResponse.json({ error: 'Invalid meeting id.' }, { status: 400 });
+  }
+
+  let supabase;
+  try {
+    supabase = await createSupabaseServerClient();
+  } catch {
+    return NextResponse.json(
+      { error: 'Auth is not configured for this environment.' },
+      { status: 503 },
+    );
+  }
+  const {
+    data: { user },
+    error: userErr,
+  } = await supabase.auth.getUser();
+  if (userErr || !user) {
+    return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
+  }
+
+  const limit = await aiLimiter.limit(`meeting-process:${user.id}`);
+  if (!limit.success) {
+    return NextResponse.json(
+      { error: 'AI rate limit reached. Try again in a minute.' },
+      { status: 429 },
+    );
+  }
+
+  let orgId: string | null = null;
+  try {
+    orgId = await getActiveOrgId(user.id);
+  } catch {
+    return NextResponse.json({ error: 'Database is not configured.' }, { status: 503 });
+  }
+  if (!orgId) {
+    return NextResponse.json({ error: 'No active organization.' }, { status: 403 });
+  }
+  try {
+    await assertCanAccessOrg(user.id, orgId, 'member');
+  } catch (err) {
+    if (err instanceof PermissionError) {
+      return NextResponse.json({ error: err.message }, { status: 403 });
+    }
+    return NextResponse.json({ error: 'Permission check failed.' }, { status: 500 });
+  }
+
+  let meeting;
+  try {
+    meeting = await getMeetingById(orgId, parsedId.data);
+  } catch {
+    return NextResponse.json({ error: 'Meeting lookup failed.' }, { status: 503 });
+  }
+  if (!meeting) {
+    return NextResponse.json({ error: 'Meeting not found.' }, { status: 404 });
+  }
+
+  // Step 1: transcribe (only if we have audio AND no segments yet).
+  try {
+    const existing = await getTranscript(orgId, meeting.id);
+    if (existing.length === 0) {
+      if (meeting.audioUrl) {
+        await updateMeetingStatus(orgId, meeting.id, 'transcribing');
+        const audioResp = await fetch(meeting.audioUrl);
+        if (!audioResp.ok) {
+          throw new Error(`Failed to download audio (${audioResp.status}).`);
+        }
+        const buffer = new Uint8Array(await audioResp.arrayBuffer());
+        const { text } = await transcribeAudio(buffer, { filename: 'meeting.audio' });
+        if (text.trim().length > 0) {
+          await addTranscriptSegments(orgId, meeting.id, [
+            { idx: 0, startMs: 0, endMs: 0, speaker: 'Speaker', text },
+          ]);
+        }
+      } else {
+        // No audio and no transcript: fail fast so the UI can ask the user
+        // to paste a transcript.
+        await updateMeetingStatus(orgId, meeting.id, 'failed');
+        await recordAudit(orgId, user.id, new Error('No audio or transcript provided.'));
+        return NextResponse.json(
+          { error: 'No audio or transcript to process.' },
+          { status: 400 },
+        );
+      }
+    }
+  } catch (err) {
+    await updateMeetingStatus(orgId, meeting.id, 'failed').catch(() => null);
+    await recordAudit(orgId, user.id, err);
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : 'Transcription failed.' },
+      { status: 502 },
+    );
+  }
+
+  // Step 2: summarise + extract action items.
+  try {
+    await updateMeetingStatus(orgId, meeting.id, 'summarizing');
+    const segments = await getTranscript(orgId, meeting.id);
+    const transcript = segments
+      .map((s) => (s.speaker ? `${s.speaker}: ${s.text}` : s.text))
+      .join('\n');
+    const { result } = await runMeetingExtract({
+      title: meeting.title,
+      transcript,
+    });
+    await updateMeetingSummary(orgId, meeting.id, result.summary);
+    if (result.actionItems.length > 0) {
+      await addActionItems(
+        orgId,
+        meeting.id,
+        result.actionItems.map((it) => ({
+          title: it.title,
+          description: it.description ?? null,
+          assigneeHint: it.assigneeHint ?? null,
+          dueDate: null,
+        })),
+      );
+    }
+    await updateMeetingStatus(orgId, meeting.id, 'ready');
+  } catch (err) {
+    await updateMeetingStatus(orgId, meeting.id, 'failed').catch(() => null);
+    await recordAudit(orgId, user.id, err);
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : 'Summarisation failed.' },
+      { status: 502 },
+    );
+  }
+
+  return NextResponse.json({ ok: true, meetingId: meeting.id });
+}
