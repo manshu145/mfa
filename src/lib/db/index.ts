@@ -1,12 +1,14 @@
 /**
- * Drizzle client (singleton).
+ * Drizzle client (lazy singleton).
  *
  * Why postgres-js (not pg): smaller, faster, and the Drizzle team's
  * recommended driver for serverless / edge-friendly Node deployments.
  *
- * Pattern: a single connection pool reused across module reloads in dev
- * (HMR would otherwise leak connections). Globals are scoped with a Symbol
- * so we don't collide with anything else.
+ * Why a Proxy: Next.js evaluates page modules at build time to collect route
+ * config. If we eagerly opened a postgres connection on import, the build
+ * would fail in any environment without DATABASE_URL set. The Proxy defers
+ * construction until the first property access (i.e. the first query), and
+ * caches the underlying client/pool on globalThis so HMR doesn't leak sockets.
  */
 
 import { drizzle } from "drizzle-orm/postgres-js";
@@ -15,27 +17,49 @@ import postgres from "postgres";
 import { requireEnv } from "@/lib/env";
 import * as schema from "./schema";
 
+type DrizzleClient = ReturnType<typeof drizzle<typeof schema>>;
+type PgClient = ReturnType<typeof postgres>;
+
 const globalForDb = globalThis as unknown as {
-  __examforgePg?: ReturnType<typeof postgres>;
+  __examforgePg?: PgClient;
+  __examforgeDb?: DrizzleClient;
 };
 
-function createClient() {
+function buildClient(): { pg: PgClient; db: DrizzleClient } {
   const url = requireEnv("DATABASE_URL");
-  return postgres(url, {
+  const pg = postgres(url, {
     // Supabase pooler caps connections; keep this conservative.
     max: 10,
-    // Auto-reconnect on transient errors.
     idle_timeout: 30,
-    // We use prepared statements via Drizzle, so leave this on.
     prepare: true,
   });
+  const db = drizzle(pg, { schema, logger: false });
+  return { pg, db };
 }
 
-const client = globalForDb.__examforgePg ?? createClient();
-if (process.env.NODE_ENV !== "production") {
-  globalForDb.__examforgePg = client;
+function getDb(): DrizzleClient {
+  if (globalForDb.__examforgeDb) return globalForDb.__examforgeDb;
+  const { pg, db } = buildClient();
+  if (process.env.NODE_ENV !== "production") {
+    globalForDb.__examforgePg = pg;
+    globalForDb.__examforgeDb = db;
+  }
+  return db;
 }
 
-export const db = drizzle(client, { schema, logger: false });
-export type Database = typeof db;
+/**
+ * Use `db` exactly as you would the eager Drizzle client:
+ *   await db.select().from(profiles).where(eq(profiles.id, userId));
+ *
+ * The Proxy materialises the underlying client on the first property access.
+ */
+export const db = new Proxy({} as DrizzleClient, {
+  get(_target, prop, receiver) {
+    const target = getDb();
+    const value = Reflect.get(target, prop, receiver);
+    return typeof value === "function" ? value.bind(target) : value;
+  },
+});
+
+export type Database = DrizzleClient;
 export { schema };
