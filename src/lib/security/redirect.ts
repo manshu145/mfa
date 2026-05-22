@@ -25,8 +25,11 @@ export function parseSafeRedirect(
   // Must start with exactly one slash.
   if (raw[0] !== '/') return fallback;
   // Reject protocol-relative (//host) and backslash-tricks (/\\host),
-  // including the URL-encoded variants browsers normalise.
-  if (raw.startsWith('//') || raw.startsWith('/\\') || raw.startsWith('/%2F') || raw.startsWith('/%5C')) {
+  // including the URL-encoded variants browsers normalise. Encoded
+  // checks are case-insensitive: `%2f` and `%2F` are the same byte to
+  // the browser, and the same goes for `%5c` / `%5C`.
+  const head = raw.slice(0, 4).toLowerCase();
+  if (raw.startsWith('//') || raw.startsWith('/\\') || head === '/%2f' || head === '/%5c') {
     return fallback;
   }
   // No control characters, no whitespace, no backslashes anywhere.

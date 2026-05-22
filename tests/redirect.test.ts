@@ -41,6 +41,18 @@ describe('parseSafeRedirect', () => {
     expect(parseSafeRedirect('/%5Cevil.com', fb)).toBe(fb);
   });
 
+  it('refuses URL-encoded slash and backslash prefixes case-insensitively', () => {
+    // Browsers treat `%2f` and `%2F` as the same byte, so the
+    // open-redirect check has to be case-insensitive on the encoded
+    // form. Same for `%5c` / `%5C`. v2 review #7.
+    expect(parseSafeRedirect('/%2fevil.com', fb)).toBe(fb);
+    expect(parseSafeRedirect('/%5cevil.com', fb)).toBe(fb);
+    expect(parseSafeRedirect('/%2Fevil.com', fb)).toBe(fb);
+    expect(parseSafeRedirect('/%5Cevil.com', fb)).toBe(fb);
+    // Mixed-case shouldn't sneak through either.
+    expect(parseSafeRedirect('/%2fEvil.com', fb)).toBe(fb);
+  });
+
   it('refuses absolute URLs and non-http schemes', () => {
     expect(parseSafeRedirect('https://evil.com', fb)).toBe(fb);
     expect(parseSafeRedirect('http://evil.com', fb)).toBe(fb);
