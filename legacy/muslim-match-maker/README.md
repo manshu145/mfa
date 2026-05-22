@@ -1,0 +1,1 @@
+Archived prior project (Muslim Couple Compatibility Checker, Vite/React PWA). Preserved here for reference only; not wired into Memora and not built or deployed. See top-level ARCHITECTURE.md for the current project.
