@@ -3,8 +3,8 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
+  BookOpen,
   Brain,
-  CalendarDays,
   CheckSquare,
   FolderKanban,
   LayoutDashboard,
@@ -18,7 +18,7 @@ import { cn } from '@/lib/utils';
 const NAV_ITEMS = [
   { href: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { href: '/meetings', label: 'Meetings', icon: Mic },
-  { href: '/knowledge', label: 'Knowledge', icon: CalendarDays },
+  { href: '/knowledge', label: 'Knowledge', icon: BookOpen },
   { href: '/tasks', label: 'Tasks', icon: CheckSquare },
   { href: '/projects', label: 'Projects', icon: FolderKanban },
   { href: '/team', label: 'Team', icon: Users },

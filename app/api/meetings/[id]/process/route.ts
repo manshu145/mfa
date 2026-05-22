@@ -15,6 +15,7 @@ import { getActiveOrgId } from '@/src/lib/auth/active-org';
 import { assertCanAccessOrg, PermissionError } from '@/src/lib/auth/permissions';
 import { runMeetingExtract } from '@/src/lib/ai/meeting-extract';
 import { transcribeAudio } from '@/src/lib/ai/transcribe';
+import { autoIndexMeeting } from '@/src/lib/rag/meeting-index';
 import { aiLimiter } from '@/src/lib/security/ratelimit';
 import { createSupabaseServerClient } from '@/src/lib/supabase/server';
 
@@ -166,6 +167,28 @@ export async function POST(_req: NextRequest, ctx: Ctx) {
       );
     }
     await updateMeetingStatus(orgId, meeting.id, 'ready');
+
+    // Auto-index the transcript into the knowledge base so it is searchable
+    // from the chat UI. Failures here are best-effort: we already marked
+    // the meeting `ready`, so a separate audit_log row is the right place
+    // to record the failure rather than reverting the meeting status.
+    try {
+      const transcriptText = segments
+        .map((s) => (s.speaker ? `${s.speaker}: ${s.text}` : s.text))
+        .join('\n');
+      const auto = await autoIndexMeeting({
+        orgId,
+        createdBy: user.id,
+        meetingId: meeting.id,
+        meetingTitle: meeting.title,
+        transcriptText,
+      });
+      if (auto.status === 'failed') {
+        await recordAudit(orgId, user.id, new Error(`auto-index: ${auto.error ?? 'unknown'}`));
+      }
+    } catch (err) {
+      await recordAudit(orgId, user.id, err);
+    }
   } catch (err) {
     await updateMeetingStatus(orgId, meeting.id, 'failed').catch(() => null);
     await recordAudit(orgId, user.id, err);
