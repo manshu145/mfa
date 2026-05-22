@@ -2,6 +2,7 @@ import {
   bigserial,
   customType,
   date,
+  index,
   integer,
   jsonb,
   numeric,
@@ -11,6 +12,7 @@ import {
   text,
   timestamp,
   unique,
+  uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core';
 import { relations, sql } from 'drizzle-orm';
@@ -328,11 +330,12 @@ export const auditLog = pgTable('audit_log', {
  * extension so we keep migrations vanilla Postgres. We always normalise the
  * email to lower-case before insert and lookup.
  *
- * Composite unique on (orgId, lower(email)) is also enforced at the
- * application layer to prevent two concurrent pending invites for the same
- * email in the same org. Drizzle does not support functional unique indexes
- * directly, so we add a partial unique on (orgId, email) and rely on the
- * caller normalising to lower-case.
+ * Uniqueness on (orgId, email) is enforced as a PARTIAL index restricted to
+ * `status = 'pending'`. Without the partial predicate a previously
+ * accepted or revoked invite would block a fresh re-invite for the same
+ * address, which is the wrong product behaviour: revoking an invite or
+ * a member should let an admin re-invite that email later. The migration
+ * for this index lives in `drizzle/0002_*.sql`.
  */
 export const invites = pgTable(
   'invites',
@@ -354,7 +357,11 @@ export const invites = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => ({
-    orgEmailUnique: unique('invites_org_email_key').on(t.orgId, t.email),
+    pendingOrgEmailUnique: uniqueIndex('invites_pending_org_email_key')
+      .on(t.orgId, t.email)
+      .where(sql`${t.status} = 'pending'`),
+    orgIdIdx: index('invites_org_id_idx').on(t.orgId),
+    statusIdx: index('invites_status_idx').on(t.status),
   }),
 );
 

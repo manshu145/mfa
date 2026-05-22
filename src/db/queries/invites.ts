@@ -60,7 +60,9 @@ export async function createInvite(input: CreateInviteInput) {
 
   // If a pending invite for the same (orgId, email) exists, refresh its
   // token + expiry and return that row instead of inserting (idempotent
-  // resend). Revoked/accepted invites are kept for audit and do not block.
+  // resend). Revoked/accepted invites are kept for audit and do not block
+  // a fresh invite once the partial unique on `status='pending'` is in
+  // place (see migration 0002).
   const existing = await db
     .select()
     .from(invites)
@@ -123,24 +125,57 @@ export async function revokeInvite(orgId: string, id: string) {
 }
 
 export interface AcceptInviteResult {
-  status: 'accepted' | 'already_member' | 'expired' | 'revoked' | 'not_found';
+  status:
+    | 'accepted'
+    | 'already_member'
+    | 'expired'
+    | 'revoked'
+    | 'not_found'
+    | 'already_accepted'
+    | 'email_mismatch';
   orgId?: string;
   role?: InviteRole;
 }
 
 /**
- * Accept an invite by token. Idempotent: if the same user accepts the same
- * token a second time the function returns 'already_member' without
- * mutating anything (the membership insert uses ON CONFLICT DO NOTHING via
- * the composite primary key on (orgId, userId)).
+ * Accept an invite by token, bound to the invited email.
+ *
+ * Hard requirements:
+ *  1. Refuse anything other than `status === 'pending'`. A token that has
+ *     already been accepted must NOT grant membership to a different
+ *     logged-in user (token replay defence).
+ *  2. The acceptor's email must equal `invite.email` (case-insensitive,
+ *     trimmed). This binds the link to the invited address so a leaked
+ *     token cannot be redeemed by an unrelated account.
+ *  3. The same user accepting the same pending token twice in a row stays
+ *     idempotent for resilience (network retries / refreshes): we still
+ *     return `already_member` with the orgId on the second call, but only
+ *     because step 2 above passes for that user.
  */
-export async function acceptInvite(token: string, userId: string): Promise<AcceptInviteResult> {
+export async function acceptInvite(
+  token: string,
+  userId: string,
+  acceptorEmail: string,
+): Promise<AcceptInviteResult> {
   const db = getDb();
   const [row] = await db.select().from(invites).where(eq(invites.token, token)).limit(1);
   if (!row) return { status: 'not_found' };
   if (row.status === 'revoked') return { status: 'revoked' };
+  if (row.status === 'accepted') {
+    // Token was already redeemed. Only the original acceptor (matched by
+    // email) may continue past this point as an idempotent no-op; everyone
+    // else is rejected outright.
+    if (normaliseEmail(acceptorEmail) !== normaliseEmail(row.email)) {
+      return { status: 'already_accepted' };
+    }
+  } else if (row.status !== 'pending') {
+    return { status: 'already_accepted' };
+  }
   if (row.expiresAt.getTime() <= Date.now() && row.status !== 'accepted') {
     return { status: 'expired' };
+  }
+  if (normaliseEmail(acceptorEmail) !== normaliseEmail(row.email)) {
+    return { status: 'email_mismatch' };
   }
 
   // Idempotent membership insert. Composite primary key on (orgId, userId)

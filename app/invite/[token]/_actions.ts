@@ -50,7 +50,7 @@ export async function acceptInviteAction(
 
   let result: Awaited<ReturnType<typeof acceptInvite>>;
   try {
-    result = await acceptInvite(tokenResult.data, user.id);
+    result = await acceptInvite(tokenResult.data, user.id, user.email ?? '');
   } catch {
     return { error: 'Could not accept the invite.' };
   }
@@ -62,6 +62,15 @@ export async function acceptInviteAction(
       return { error: 'That invite has expired. Ask for a fresh link.' };
     case 'revoked':
       return { error: 'That invite was revoked.' };
+    case 'already_accepted':
+      return {
+        error: 'That invite has already been used. Ask for a fresh link.',
+      };
+    case 'email_mismatch':
+      return {
+        error:
+          'This invite was sent to a different email. Sign in with the invited address and try again.',
+      };
     case 'accepted':
     case 'already_member':
       revalidatePath('/dashboard');
