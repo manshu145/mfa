@@ -27,3 +27,6 @@ coverage/
 .turbo/
 .swc/
 .drizzle-cache/
+
+# TypeScript incremental build info
+*.tsbuildinfo

@@ -1,0 +1,430 @@
+import {
+  bigserial,
+  customType,
+  date,
+  integer,
+  jsonb,
+  numeric,
+  pgEnum,
+  pgTable,
+  primaryKey,
+  text,
+  timestamp,
+  unique,
+  uuid,
+} from 'drizzle-orm/pg-core';
+import { relations, sql } from 'drizzle-orm';
+
+/**
+ * pgvector column type. Drizzle does not ship a built-in vector type, so we
+ * roll our own customType that emits `vector(1536)` and serialises arrays as
+ * the `[a,b,c]` literal pgvector accepts.
+ */
+const vector = customType<{ data: number[]; driverData: string }>({
+  dataType() {
+    return 'vector(1536)';
+  },
+  toDriver(value) {
+    return `[${value.join(',')}]`;
+  },
+  fromDriver(value) {
+    if (typeof value === 'string') {
+      const stripped = value.replace(/^\[|\]$/g, '');
+      if (stripped.length === 0) return [];
+      return stripped.split(',').map((n) => Number(n));
+    }
+    return value as number[];
+  },
+});
+
+/* -------------------------------------------------------------------------- */
+/* Enums                                                                       */
+/* -------------------------------------------------------------------------- */
+
+export const orgPlanEnum = pgEnum('org_plan', ['free', 'pro', 'enterprise']);
+export const orgRoleEnum = pgEnum('org_role', ['owner', 'admin', 'member', 'viewer']);
+export const meetingStatusEnum = pgEnum('meeting_status', [
+  'pending',
+  'transcribing',
+  'summarizing',
+  'ready',
+  'failed',
+]);
+export const actionItemStatusEnum = pgEnum('action_item_status', ['open', 'done', 'cancelled']);
+export const knowledgeSourceTypeEnum = pgEnum('knowledge_source_type', [
+  'upload',
+  'paste',
+  'meeting',
+]);
+export const knowledgeDocStatusEnum = pgEnum('knowledge_doc_status', [
+  'pending',
+  'indexing',
+  'ready',
+  'failed',
+]);
+export const projectStatusEnum = pgEnum('project_status', ['active', 'archived']);
+export const taskStatusEnum = pgEnum('task_status', ['todo', 'in_progress', 'blocked', 'done']);
+export const taskPriorityEnum = pgEnum('task_priority', ['low', 'medium', 'high', 'urgent']);
+
+/* -------------------------------------------------------------------------- */
+/* Profiles                                                                    */
+/* -------------------------------------------------------------------------- */
+
+export const profiles = pgTable('profiles', {
+  // FK to auth.users.id, but we only declare the column type here; the FK is
+  // managed by Supabase Auth (the auth schema lives outside Drizzle's view).
+  id: uuid('id').primaryKey(),
+  fullName: text('full_name'),
+  avatarUrl: text('avatar_url'),
+  timezone: text('timezone').notNull().default('UTC'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+/* -------------------------------------------------------------------------- */
+/* Organizations + members                                                     */
+/* -------------------------------------------------------------------------- */
+
+export const organizations = pgTable('organizations', {
+  id: uuid('id')
+    .primaryKey()
+    .default(sql`gen_random_uuid()`),
+  name: text('name').notNull(),
+  slug: text('slug').notNull().unique(),
+  ownerId: uuid('owner_id')
+    .notNull()
+    .references(() => profiles.id, { onDelete: 'restrict' }),
+  plan: orgPlanEnum('plan').notNull().default('free'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const organizationMembers = pgTable(
+  'organization_members',
+  {
+    orgId: uuid('org_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'cascade' }),
+    role: orgRoleEnum('role').notNull().default('member'),
+    invitedBy: uuid('invited_by').references(() => profiles.id, { onDelete: 'set null' }),
+    joinedAt: timestamp('joined_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => ({
+    pk: primaryKey({ columns: [t.orgId, t.userId] }),
+  }),
+);
+
+/* -------------------------------------------------------------------------- */
+/* Meetings + transcripts                                                      */
+/* -------------------------------------------------------------------------- */
+
+export const meetings = pgTable('meetings', {
+  id: uuid('id')
+    .primaryKey()
+    .default(sql`gen_random_uuid()`),
+  orgId: uuid('org_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  createdBy: uuid('created_by')
+    .notNull()
+    .references(() => profiles.id, { onDelete: 'restrict' }),
+  title: text('title').notNull(),
+  audioUrl: text('audio_url'),
+  startedAt: timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
+  endedAt: timestamp('ended_at', { withTimezone: true }),
+  status: meetingStatusEnum('status').notNull().default('pending'),
+  summary: text('summary'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const transcriptSegments = pgTable('transcript_segments', {
+  id: uuid('id')
+    .primaryKey()
+    .default(sql`gen_random_uuid()`),
+  meetingId: uuid('meeting_id')
+    .notNull()
+    .references(() => meetings.id, { onDelete: 'cascade' }),
+  speaker: text('speaker').notNull().default('Unknown'),
+  startMs: integer('start_ms').notNull(),
+  endMs: integer('end_ms').notNull(),
+  text: text('text').notNull(),
+  idx: integer('idx').notNull(),
+});
+
+/* -------------------------------------------------------------------------- */
+/* Projects + tasks (declared before action_items to satisfy the FK)           */
+/* -------------------------------------------------------------------------- */
+
+export const projects = pgTable('projects', {
+  id: uuid('id')
+    .primaryKey()
+    .default(sql`gen_random_uuid()`),
+  orgId: uuid('org_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  createdBy: uuid('created_by')
+    .notNull()
+    .references(() => profiles.id, { onDelete: 'restrict' }),
+  name: text('name').notNull(),
+  description: text('description'),
+  status: projectStatusEnum('status').notNull().default('active'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const tasks = pgTable('tasks', {
+  id: uuid('id')
+    .primaryKey()
+    .default(sql`gen_random_uuid()`),
+  orgId: uuid('org_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  projectId: uuid('project_id').references(() => projects.id, { onDelete: 'set null' }),
+  createdBy: uuid('created_by')
+    .notNull()
+    .references(() => profiles.id, { onDelete: 'restrict' }),
+  assigneeId: uuid('assignee_id').references(() => profiles.id, { onDelete: 'set null' }),
+  title: text('title').notNull(),
+  description: text('description'),
+  status: taskStatusEnum('status').notNull().default('todo'),
+  priority: taskPriorityEnum('priority').notNull().default('medium'),
+  aiPriorityScore: numeric('ai_priority_score', { precision: 5, scale: 2 }),
+  aiPriorityReason: text('ai_priority_reason'),
+  dueDate: timestamp('due_date', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const taskDependencies = pgTable(
+  'task_dependencies',
+  {
+    taskId: uuid('task_id')
+      .notNull()
+      .references(() => tasks.id, { onDelete: 'cascade' }),
+    dependsOnId: uuid('depends_on_id')
+      .notNull()
+      .references(() => tasks.id, { onDelete: 'cascade' }),
+  },
+  (t) => ({
+    pk: primaryKey({ columns: [t.taskId, t.dependsOnId] }),
+  }),
+);
+
+/* -------------------------------------------------------------------------- */
+/* Action items (FK to tasks resolved via lazy arrow)                          */
+/* -------------------------------------------------------------------------- */
+
+export const actionItems = pgTable('action_items', {
+  id: uuid('id')
+    .primaryKey()
+    .default(sql`gen_random_uuid()`),
+  meetingId: uuid('meeting_id')
+    .notNull()
+    .references(() => meetings.id, { onDelete: 'cascade' }),
+  orgId: uuid('org_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  assigneeId: uuid('assignee_id').references(() => profiles.id, { onDelete: 'set null' }),
+  title: text('title').notNull(),
+  description: text('description'),
+  dueDate: timestamp('due_date', { withTimezone: true }),
+  status: actionItemStatusEnum('status').notNull().default('open'),
+  linkedTaskId: uuid('linked_task_id').references(() => tasks.id, { onDelete: 'set null' }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+/* -------------------------------------------------------------------------- */
+/* Knowledge base                                                              */
+/* -------------------------------------------------------------------------- */
+
+export const knowledgeDocuments = pgTable('knowledge_documents', {
+  id: uuid('id')
+    .primaryKey()
+    .default(sql`gen_random_uuid()`),
+  orgId: uuid('org_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  createdBy: uuid('created_by')
+    .notNull()
+    .references(() => profiles.id, { onDelete: 'restrict' }),
+  title: text('title').notNull(),
+  sourceType: knowledgeSourceTypeEnum('source_type').notNull(),
+  sourceMeetingId: uuid('source_meeting_id').references(() => meetings.id, {
+    onDelete: 'set null',
+  }),
+  mimeType: text('mime_type'),
+  sizeBytes: integer('size_bytes'),
+  status: knowledgeDocStatusEnum('status').notNull().default('pending'),
+  tokenCount: integer('token_count'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const knowledgeChunks = pgTable('knowledge_chunks', {
+  id: uuid('id')
+    .primaryKey()
+    .default(sql`gen_random_uuid()`),
+  documentId: uuid('document_id')
+    .notNull()
+    .references(() => knowledgeDocuments.id, { onDelete: 'cascade' }),
+  orgId: uuid('org_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  idx: integer('idx').notNull(),
+  content: text('content').notNull(),
+  embedding: vector('embedding'),
+  tokenCount: integer('token_count'),
+  metadata: jsonb('metadata'),
+});
+
+/* -------------------------------------------------------------------------- */
+/* Daily summaries + audit log                                                 */
+/* -------------------------------------------------------------------------- */
+
+export const dailySummaries = pgTable(
+  'daily_summaries',
+  {
+    id: uuid('id')
+      .primaryKey()
+      .default(sql`gen_random_uuid()`),
+    orgId: uuid('org_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'cascade' }),
+    date: date('date').notNull(),
+    summary: text('summary').notNull(),
+    highlights: jsonb('highlights'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => ({
+    perUserPerDay: unique('daily_summaries_org_user_date_key').on(t.orgId, t.userId, t.date),
+  }),
+);
+
+export const auditLog = pgTable('audit_log', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  orgId: uuid('org_id').references(() => organizations.id, { onDelete: 'set null' }),
+  userId: uuid('user_id').references(() => profiles.id, { onDelete: 'set null' }),
+  action: text('action').notNull(),
+  targetType: text('target_type'),
+  targetId: uuid('target_id'),
+  metadata: jsonb('metadata'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+/* -------------------------------------------------------------------------- */
+/* Relations                                                                   */
+/* -------------------------------------------------------------------------- */
+
+export const profilesRelations = relations(profiles, ({ many }) => ({
+  ownedOrganizations: many(organizations),
+  memberships: many(organizationMembers),
+}));
+
+export const organizationsRelations = relations(organizations, ({ one, many }) => ({
+  owner: one(profiles, { fields: [organizations.ownerId], references: [profiles.id] }),
+  members: many(organizationMembers),
+  meetings: many(meetings),
+  projects: many(projects),
+  tasks: many(tasks),
+  knowledgeDocuments: many(knowledgeDocuments),
+  knowledgeChunks: many(knowledgeChunks),
+  dailySummaries: many(dailySummaries),
+}));
+
+export const organizationMembersRelations = relations(organizationMembers, ({ one }) => ({
+  organization: one(organizations, {
+    fields: [organizationMembers.orgId],
+    references: [organizations.id],
+  }),
+  user: one(profiles, { fields: [organizationMembers.userId], references: [profiles.id] }),
+  inviter: one(profiles, { fields: [organizationMembers.invitedBy], references: [profiles.id] }),
+}));
+
+export const meetingsRelations = relations(meetings, ({ one, many }) => ({
+  organization: one(organizations, {
+    fields: [meetings.orgId],
+    references: [organizations.id],
+  }),
+  creator: one(profiles, { fields: [meetings.createdBy], references: [profiles.id] }),
+  segments: many(transcriptSegments),
+  actionItems: many(actionItems),
+}));
+
+export const transcriptSegmentsRelations = relations(transcriptSegments, ({ one }) => ({
+  meeting: one(meetings, {
+    fields: [transcriptSegments.meetingId],
+    references: [meetings.id],
+  }),
+}));
+
+export const actionItemsRelations = relations(actionItems, ({ one }) => ({
+  meeting: one(meetings, { fields: [actionItems.meetingId], references: [meetings.id] }),
+  organization: one(organizations, {
+    fields: [actionItems.orgId],
+    references: [organizations.id],
+  }),
+  assignee: one(profiles, { fields: [actionItems.assigneeId], references: [profiles.id] }),
+  linkedTask: one(tasks, { fields: [actionItems.linkedTaskId], references: [tasks.id] }),
+}));
+
+export const projectsRelations = relations(projects, ({ one, many }) => ({
+  organization: one(organizations, {
+    fields: [projects.orgId],
+    references: [organizations.id],
+  }),
+  creator: one(profiles, { fields: [projects.createdBy], references: [profiles.id] }),
+  tasks: many(tasks),
+}));
+
+export const tasksRelations = relations(tasks, ({ one, many }) => ({
+  organization: one(organizations, { fields: [tasks.orgId], references: [organizations.id] }),
+  project: one(projects, { fields: [tasks.projectId], references: [projects.id] }),
+  creator: one(profiles, { fields: [tasks.createdBy], references: [profiles.id] }),
+  assignee: one(profiles, { fields: [tasks.assigneeId], references: [profiles.id] }),
+  dependencies: many(taskDependencies),
+}));
+
+export const taskDependenciesRelations = relations(taskDependencies, ({ one }) => ({
+  task: one(tasks, { fields: [taskDependencies.taskId], references: [tasks.id] }),
+  dependsOn: one(tasks, { fields: [taskDependencies.dependsOnId], references: [tasks.id] }),
+}));
+
+export const knowledgeDocumentsRelations = relations(knowledgeDocuments, ({ one, many }) => ({
+  organization: one(organizations, {
+    fields: [knowledgeDocuments.orgId],
+    references: [organizations.id],
+  }),
+  creator: one(profiles, { fields: [knowledgeDocuments.createdBy], references: [profiles.id] }),
+  sourceMeeting: one(meetings, {
+    fields: [knowledgeDocuments.sourceMeetingId],
+    references: [meetings.id],
+  }),
+  chunks: many(knowledgeChunks),
+}));
+
+export const knowledgeChunksRelations = relations(knowledgeChunks, ({ one }) => ({
+  document: one(knowledgeDocuments, {
+    fields: [knowledgeChunks.documentId],
+    references: [knowledgeDocuments.id],
+  }),
+  organization: one(organizations, {
+    fields: [knowledgeChunks.orgId],
+    references: [organizations.id],
+  }),
+}));
+
+export const dailySummariesRelations = relations(dailySummaries, ({ one }) => ({
+  organization: one(organizations, {
+    fields: [dailySummaries.orgId],
+    references: [organizations.id],
+  }),
+  user: one(profiles, { fields: [dailySummaries.userId], references: [profiles.id] }),
+}));
+
+export const auditLogRelations = relations(auditLog, ({ one }) => ({
+  organization: one(organizations, { fields: [auditLog.orgId], references: [organizations.id] }),
+  user: one(profiles, { fields: [auditLog.userId], references: [profiles.id] }),
+}));
