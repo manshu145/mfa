@@ -22,6 +22,13 @@
       "when": 1779426273185,
       "tag": "0002_great_korvac",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1779426925076,
+      "tag": "0003_parched_doomsday",
+      "breakpoints": true
     }
   ]
 }

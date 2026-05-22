@@ -115,6 +115,10 @@ export const organizationMembers = pgTable(
   },
   (t) => ({
     pk: primaryKey({ columns: [t.orgId, t.userId] }),
+    // Reverse lookup: getActiveOrgId queries by user id alone.
+    userIdIdx: index('organization_members_user_idx').on(t.userId),
+    // Hot path for last-owner / role count.
+    orgRoleIdx: index('organization_members_org_role_idx').on(t.orgId, t.role),
   }),
 );
 
@@ -122,82 +126,116 @@ export const organizationMembers = pgTable(
 /* Meetings + transcripts                                                      */
 /* -------------------------------------------------------------------------- */
 
-export const meetings = pgTable('meetings', {
-  id: uuid('id')
-    .primaryKey()
-    .default(sql`gen_random_uuid()`),
-  orgId: uuid('org_id')
-    .notNull()
-    .references(() => organizations.id, { onDelete: 'cascade' }),
-  createdBy: uuid('created_by')
-    .notNull()
-    .references(() => profiles.id, { onDelete: 'restrict' }),
-  title: text('title').notNull(),
-  audioUrl: text('audio_url'),
-  startedAt: timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
-  endedAt: timestamp('ended_at', { withTimezone: true }),
-  status: meetingStatusEnum('status').notNull().default('pending'),
-  summary: text('summary'),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-});
+export const meetings = pgTable(
+  'meetings',
+  {
+    id: uuid('id')
+      .primaryKey()
+      .default(sql`gen_random_uuid()`),
+    orgId: uuid('org_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    createdBy: uuid('created_by')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'restrict' }),
+    title: text('title').notNull(),
+    audioUrl: text('audio_url'),
+    startedAt: timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
+    endedAt: timestamp('ended_at', { withTimezone: true }),
+    status: meetingStatusEnum('status').notNull().default('pending'),
+    summary: text('summary'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => ({
+    // Hot listing path: WHERE org_id = $1 ORDER BY created_at DESC.
+    orgCreatedAtIdx: index('meetings_org_created_at_idx').on(t.orgId, t.createdAt),
+    statusIdx: index('meetings_status_idx').on(t.status),
+  }),
+);
 
-export const transcriptSegments = pgTable('transcript_segments', {
-  id: uuid('id')
-    .primaryKey()
-    .default(sql`gen_random_uuid()`),
-  meetingId: uuid('meeting_id')
-    .notNull()
-    .references(() => meetings.id, { onDelete: 'cascade' }),
-  speaker: text('speaker').notNull().default('Unknown'),
-  startMs: integer('start_ms').notNull(),
-  endMs: integer('end_ms').notNull(),
-  text: text('text').notNull(),
-  idx: integer('idx').notNull(),
-});
+export const transcriptSegments = pgTable(
+  'transcript_segments',
+  {
+    id: uuid('id')
+      .primaryKey()
+      .default(sql`gen_random_uuid()`),
+    meetingId: uuid('meeting_id')
+      .notNull()
+      .references(() => meetings.id, { onDelete: 'cascade' }),
+    speaker: text('speaker').notNull().default('Unknown'),
+    startMs: integer('start_ms').notNull(),
+    endMs: integer('end_ms').notNull(),
+    text: text('text').notNull(),
+    idx: integer('idx').notNull(),
+  },
+  (t) => ({
+    // Foreign-key lookup path: getTranscript orders by idx within meeting.
+    meetingIdxIdx: index('transcript_segments_meeting_idx_idx').on(t.meetingId, t.idx),
+  }),
+);
 
 /* -------------------------------------------------------------------------- */
 /* Projects + tasks (declared before action_items to satisfy the FK)           */
 /* -------------------------------------------------------------------------- */
 
-export const projects = pgTable('projects', {
-  id: uuid('id')
-    .primaryKey()
-    .default(sql`gen_random_uuid()`),
-  orgId: uuid('org_id')
-    .notNull()
-    .references(() => organizations.id, { onDelete: 'cascade' }),
-  createdBy: uuid('created_by')
-    .notNull()
-    .references(() => profiles.id, { onDelete: 'restrict' }),
-  name: text('name').notNull(),
-  description: text('description'),
-  status: projectStatusEnum('status').notNull().default('active'),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-});
+export const projects = pgTable(
+  'projects',
+  {
+    id: uuid('id')
+      .primaryKey()
+      .default(sql`gen_random_uuid()`),
+    orgId: uuid('org_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    createdBy: uuid('created_by')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'restrict' }),
+    name: text('name').notNull(),
+    description: text('description'),
+    status: projectStatusEnum('status').notNull().default('active'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => ({
+    orgCreatedAtIdx: index('projects_org_created_at_idx').on(t.orgId, t.createdAt),
+  }),
+);
 
-export const tasks = pgTable('tasks', {
-  id: uuid('id')
-    .primaryKey()
-    .default(sql`gen_random_uuid()`),
-  orgId: uuid('org_id')
-    .notNull()
-    .references(() => organizations.id, { onDelete: 'cascade' }),
-  projectId: uuid('project_id').references(() => projects.id, { onDelete: 'set null' }),
-  createdBy: uuid('created_by')
-    .notNull()
-    .references(() => profiles.id, { onDelete: 'restrict' }),
-  assigneeId: uuid('assignee_id').references(() => profiles.id, { onDelete: 'set null' }),
-  title: text('title').notNull(),
-  description: text('description'),
-  status: taskStatusEnum('status').notNull().default('todo'),
-  priority: taskPriorityEnum('priority').notNull().default('medium'),
-  aiPriorityScore: numeric('ai_priority_score', { precision: 5, scale: 2 }),
-  aiPriorityReason: text('ai_priority_reason'),
-  dueDate: timestamp('due_date', { withTimezone: true }),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-});
+export const tasks = pgTable(
+  'tasks',
+  {
+    id: uuid('id')
+      .primaryKey()
+      .default(sql`gen_random_uuid()`),
+    orgId: uuid('org_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    projectId: uuid('project_id').references(() => projects.id, { onDelete: 'set null' }),
+    createdBy: uuid('created_by')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'restrict' }),
+    assigneeId: uuid('assignee_id').references(() => profiles.id, { onDelete: 'set null' }),
+    title: text('title').notNull(),
+    description: text('description'),
+    status: taskStatusEnum('status').notNull().default('todo'),
+    priority: taskPriorityEnum('priority').notNull().default('medium'),
+    aiPriorityScore: numeric('ai_priority_score', { precision: 5, scale: 2 }),
+    aiPriorityReason: text('ai_priority_reason'),
+    dueDate: timestamp('due_date', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => ({
+    // Hot listing path: WHERE org_id = $1 ORDER BY created_at DESC.
+    orgCreatedAtIdx: index('tasks_org_created_at_idx').on(t.orgId, t.createdAt),
+    // Per-project listing.
+    orgProjectIdx: index('tasks_org_project_idx').on(t.orgId, t.projectId),
+    // "My tasks" view.
+    orgAssigneeIdx: index('tasks_org_assignee_idx').on(t.orgId, t.assigneeId),
+    // Daily summary filters by status.
+    orgStatusIdx: index('tasks_org_status_idx').on(t.orgId, t.status),
+  }),
+);
 
 export const taskDependencies = pgTable(
   'task_dependencies',
@@ -211,6 +249,8 @@ export const taskDependencies = pgTable(
   },
   (t) => ({
     pk: primaryKey({ columns: [t.taskId, t.dependsOnId] }),
+    // Reverse lookup: "what depends on this task?" used by cycle detection.
+    dependsOnIdx: index('task_dependencies_depends_on_idx').on(t.dependsOnId),
   }),
 );
 
@@ -218,67 +258,96 @@ export const taskDependencies = pgTable(
 /* Action items (FK to tasks resolved via lazy arrow)                          */
 /* -------------------------------------------------------------------------- */
 
-export const actionItems = pgTable('action_items', {
-  id: uuid('id')
-    .primaryKey()
-    .default(sql`gen_random_uuid()`),
-  meetingId: uuid('meeting_id')
-    .notNull()
-    .references(() => meetings.id, { onDelete: 'cascade' }),
-  orgId: uuid('org_id')
-    .notNull()
-    .references(() => organizations.id, { onDelete: 'cascade' }),
-  assigneeId: uuid('assignee_id').references(() => profiles.id, { onDelete: 'set null' }),
-  title: text('title').notNull(),
-  description: text('description'),
-  dueDate: timestamp('due_date', { withTimezone: true }),
-  status: actionItemStatusEnum('status').notNull().default('open'),
-  linkedTaskId: uuid('linked_task_id').references(() => tasks.id, { onDelete: 'set null' }),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-});
+export const actionItems = pgTable(
+  'action_items',
+  {
+    id: uuid('id')
+      .primaryKey()
+      .default(sql`gen_random_uuid()`),
+    meetingId: uuid('meeting_id')
+      .notNull()
+      .references(() => meetings.id, { onDelete: 'cascade' }),
+    orgId: uuid('org_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    assigneeId: uuid('assignee_id').references(() => profiles.id, { onDelete: 'set null' }),
+    title: text('title').notNull(),
+    description: text('description'),
+    dueDate: timestamp('due_date', { withTimezone: true }),
+    status: actionItemStatusEnum('status').notNull().default('open'),
+    linkedTaskId: uuid('linked_task_id').references(() => tasks.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => ({
+    orgCreatedAtIdx: index('action_items_org_created_at_idx').on(t.orgId, t.createdAt),
+    meetingIdx: index('action_items_meeting_idx').on(t.meetingId),
+    orgAssigneeIdx: index('action_items_org_assignee_idx').on(t.orgId, t.assigneeId),
+  }),
+);
 
 /* -------------------------------------------------------------------------- */
 /* Knowledge base                                                              */
 /* -------------------------------------------------------------------------- */
 
-export const knowledgeDocuments = pgTable('knowledge_documents', {
-  id: uuid('id')
-    .primaryKey()
-    .default(sql`gen_random_uuid()`),
-  orgId: uuid('org_id')
-    .notNull()
-    .references(() => organizations.id, { onDelete: 'cascade' }),
-  createdBy: uuid('created_by')
-    .notNull()
-    .references(() => profiles.id, { onDelete: 'restrict' }),
-  title: text('title').notNull(),
-  sourceType: knowledgeSourceTypeEnum('source_type').notNull(),
-  sourceMeetingId: uuid('source_meeting_id').references(() => meetings.id, {
-    onDelete: 'set null',
+export const knowledgeDocuments = pgTable(
+  'knowledge_documents',
+  {
+    id: uuid('id')
+      .primaryKey()
+      .default(sql`gen_random_uuid()`),
+    orgId: uuid('org_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    createdBy: uuid('created_by')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'restrict' }),
+    title: text('title').notNull(),
+    sourceType: knowledgeSourceTypeEnum('source_type').notNull(),
+    sourceMeetingId: uuid('source_meeting_id').references(() => meetings.id, {
+      onDelete: 'set null',
+    }),
+    mimeType: text('mime_type'),
+    sizeBytes: integer('size_bytes'),
+    status: knowledgeDocStatusEnum('status').notNull().default('pending'),
+    tokenCount: integer('token_count'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => ({
+    orgCreatedAtIdx: index('knowledge_documents_org_created_at_idx').on(t.orgId, t.createdAt),
+    sourceMeetingIdx: index('knowledge_documents_source_meeting_idx').on(t.sourceMeetingId),
   }),
-  mimeType: text('mime_type'),
-  sizeBytes: integer('size_bytes'),
-  status: knowledgeDocStatusEnum('status').notNull().default('pending'),
-  tokenCount: integer('token_count'),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-});
+);
 
-export const knowledgeChunks = pgTable('knowledge_chunks', {
-  id: uuid('id')
-    .primaryKey()
-    .default(sql`gen_random_uuid()`),
-  documentId: uuid('document_id')
-    .notNull()
-    .references(() => knowledgeDocuments.id, { onDelete: 'cascade' }),
-  orgId: uuid('org_id')
-    .notNull()
-    .references(() => organizations.id, { onDelete: 'cascade' }),
-  idx: integer('idx').notNull(),
-  content: text('content').notNull(),
-  embedding: vector('embedding'),
-  tokenCount: integer('token_count'),
-  metadata: jsonb('metadata'),
-});
+export const knowledgeChunks = pgTable(
+  'knowledge_chunks',
+  {
+    id: uuid('id')
+      .primaryKey()
+      .default(sql`gen_random_uuid()`),
+    documentId: uuid('document_id')
+      .notNull()
+      .references(() => knowledgeDocuments.id, { onDelete: 'cascade' }),
+    orgId: uuid('org_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    idx: integer('idx').notNull(),
+    content: text('content').notNull(),
+    embedding: vector('embedding'),
+    tokenCount: integer('token_count'),
+    metadata: jsonb('metadata'),
+  },
+  (t) => ({
+    // Per-document chunk lookup (audit page renders chunks in order).
+    docIdxIdx: index('knowledge_chunks_doc_idx_idx').on(t.documentId, t.idx),
+    // org-scoped reads for vector + FTS retrieval (the WHERE clause).
+    orgIdx: index('knowledge_chunks_org_idx').on(t.orgId),
+    // The HNSW vector index and the GIN tsvector index require pgvector
+    // and to_tsvector respectively. drizzle-kit does not yet emit the
+    // raw `USING hnsw` / `USING gin` clauses, so we add them as raw
+    // statements at the end of the indexes migration. See
+    // drizzle/0003_*.sql for the actual CREATE INDEX statements.
+  }),
+);
 
 /* -------------------------------------------------------------------------- */
 /* Daily summaries + audit log                                                 */
@@ -303,19 +372,31 @@ export const dailySummaries = pgTable(
   },
   (t) => ({
     perUserPerDay: unique('daily_summaries_org_user_date_key').on(t.orgId, t.userId, t.date),
+    // "Show me my recent summaries" path.
+    orgUserDateIdx: index('daily_summaries_org_user_date_idx').on(
+      t.orgId,
+      t.userId,
+      t.date,
+    ),
   }),
 );
 
-export const auditLog = pgTable('audit_log', {
-  id: bigserial('id', { mode: 'number' }).primaryKey(),
-  orgId: uuid('org_id').references(() => organizations.id, { onDelete: 'set null' }),
-  userId: uuid('user_id').references(() => profiles.id, { onDelete: 'set null' }),
-  action: text('action').notNull(),
-  targetType: text('target_type'),
-  targetId: uuid('target_id'),
-  metadata: jsonb('metadata'),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-});
+export const auditLog = pgTable(
+  'audit_log',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    orgId: uuid('org_id').references(() => organizations.id, { onDelete: 'set null' }),
+    userId: uuid('user_id').references(() => profiles.id, { onDelete: 'set null' }),
+    action: text('action').notNull(),
+    targetType: text('target_type'),
+    targetId: uuid('target_id'),
+    metadata: jsonb('metadata'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => ({
+    orgCreatedAtIdx: index('audit_log_org_created_at_idx').on(t.orgId, t.createdAt),
+  }),
+);
 
 /* -------------------------------------------------------------------------- */
 /* Invites                                                                     */
