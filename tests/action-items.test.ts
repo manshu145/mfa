@@ -27,6 +27,18 @@ const dbMock = vi.hoisted(() => ({
   }),
   transaction: async (cb: (tx: unknown) => Promise<unknown>) => {
     const tx = {
+      // Inside the tx the production code now calls `tx.select(...).from(...).where(...)`
+      // (no `.limit`) to read the surviving linked rows BEFORE the delete.
+      select: (_cols: unknown) => ({
+        from: () => ({
+          where: async () => {
+            state.ops.push('select-linked');
+            return [...state.rows.values()]
+              .filter((r) => r.linkedTaskId != null)
+              .map((r) => ({ title: r.title }));
+          },
+        }),
+      }),
       delete: () => ({
         where: async () => {
           state.ops.push('delete-unlinked');
@@ -84,7 +96,7 @@ describe('replaceMeetingActionItems', () => {
       { title: 'Book room' },
     ]);
     expect(inserted).toHaveLength(2);
-    expect(state.ops).toEqual(['delete-unlinked', 'insert:2']);
+    expect(state.ops).toEqual(['select-linked', 'delete-unlinked', 'insert:2']);
   });
 
   it('removes prior un-linked rows before inserting the new batch (no duplicates on retry)', async () => {
@@ -158,6 +170,74 @@ describe('replaceMeetingActionItems', () => {
     const result = await replaceMeetingActionItems('org-1', 'meeting-1', []);
     expect(result).toEqual([]);
     expect(state.rows.has('old-1')).toBe(false);
-    expect(state.ops).toEqual(['delete-unlinked']);
+    expect(state.ops).toEqual(['select-linked', 'delete-unlinked']);
+  });
+
+  it('dedupes the new batch against surviving linked rows by lower(trim(title))', async () => {
+    // A previous extraction produced "Schedule call with Bob", which the
+    // user converted to a task. linkedTaskId is now set so the row stays.
+    state.rows.set('linked-1', {
+      id: 'linked-1',
+      meetingId: 'meeting-1',
+      orgId: 'org-1',
+      title: 'Schedule call with Bob',
+      linkedTaskId: 'task-bob',
+    });
+    // Plus an un-linked stale row that the delete should sweep away.
+    state.rows.set('stale-1', {
+      id: 'stale-1',
+      meetingId: 'meeting-1',
+      orgId: 'org-1',
+      title: 'Old: irrelevant',
+      linkedTaskId: null,
+    });
+
+    // The AI re-extracts the same item with case / whitespace variation,
+    // plus a brand-new item.
+    const inserted = await replaceMeetingActionItems('org-1', 'meeting-1', [
+      { title: '  schedule CALL with Bob  ' },
+      { title: 'Send draft to Alice' },
+    ]);
+
+    // Only the brand-new item survives the dedup filter.
+    expect(inserted).toHaveLength(1);
+    expect(inserted[0]?.title).toBe('Send draft to Alice');
+    expect(state.ops).toEqual(['select-linked', 'delete-unlinked', 'insert:1']);
+    // The linked row is still present.
+    expect(state.rows.has('linked-1')).toBe(true);
+    // The stale un-linked row was swept by the delete.
+    expect(state.rows.has('stale-1')).toBe(false);
+    // Final visible titles: linked + one new (no dup of "Schedule call with Bob").
+    const titles = [...state.rows.values()]
+      .map((r) => r.title.trim().toLowerCase())
+      .sort();
+    expect(titles).toEqual(['schedule call with bob', 'send draft to alice']);
+  });
+
+  it('skips insert entirely when every batch row collides with a linked row', async () => {
+    state.rows.set('linked-1', {
+      id: 'linked-1',
+      meetingId: 'meeting-1',
+      orgId: 'org-1',
+      title: 'Send notes',
+      linkedTaskId: 'task-a',
+    });
+    state.rows.set('linked-2', {
+      id: 'linked-2',
+      meetingId: 'meeting-1',
+      orgId: 'org-1',
+      title: 'Book room',
+      linkedTaskId: 'task-b',
+    });
+
+    const inserted = await replaceMeetingActionItems('org-1', 'meeting-1', [
+      { title: 'send notes' },
+      { title: 'BOOK ROOM' },
+    ]);
+
+    expect(inserted).toEqual([]);
+    expect(state.ops).toEqual(['select-linked', 'delete-unlinked']);
+    // Both linked rows still present, no new rows inserted.
+    expect(state.rows.size).toBe(2);
   });
 });

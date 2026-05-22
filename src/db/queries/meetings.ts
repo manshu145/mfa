@@ -198,6 +198,13 @@ export interface NewActionItem {
  * a single transaction. Rows whose `linked_task_id` is set are preserved
  * so converting an action item to a task and reprocessing the meeting
  * does not orphan the task or the link.
+ *
+ * Linked-row dedup: the AI may re-extract a sentence whose original
+ * extraction was already converted to a task. Without dedup we would
+ * preserve the linked row and insert a fresh un-linked twin with the
+ * same title, leaving two rows for the same action visible in the UI.
+ * We compute `lower(trim(title))` of the surviving linked rows for this
+ * meeting and skip any new batch row whose normalised title matches.
  */
 export async function replaceMeetingActionItems(
   orgId: string,
@@ -216,6 +223,24 @@ export async function replaceMeetingActionItems(
   }
 
   return db.transaction(async (tx) => {
+    // Capture surviving linked-row titles BEFORE the delete so we can
+    // dedupe the new batch against them. The delete only removes rows
+    // where `linked_task_id IS NULL`, so any row returned here is one
+    // we will keep around.
+    const linkedRows = await tx
+      .select({ title: actionItems.title })
+      .from(actionItems)
+      .where(
+        and(
+          eq(actionItems.orgId, orgId),
+          eq(actionItems.meetingId, meetingId),
+          sql`${actionItems.linkedTaskId} is not null`,
+        ),
+      );
+    const linkedTitleSet = new Set(
+      linkedRows.map((r) => r.title.trim().toLowerCase()),
+    );
+
     // Drop any un-linked auto-generated rows for this meeting. Linked
     // ones are kept so they continue to point at their task.
     await tx
@@ -228,12 +253,19 @@ export async function replaceMeetingActionItems(
         ),
       );
 
-    if (items.length === 0) return [];
+    // Filter out batch rows whose normalised title matches a surviving
+    // linked row. This is the linked-row dedup that prevents visible
+    // duplicates after reprocess + previous task-conversion.
+    const filtered = items.filter(
+      (it) => !linkedTitleSet.has(it.title.trim().toLowerCase()),
+    );
+
+    if (filtered.length === 0) return [];
 
     const inserted = await tx
       .insert(actionItems)
       .values(
-        items.map((it) => ({
+        filtered.map((it) => ({
           meetingId,
           orgId,
           title: it.title,
