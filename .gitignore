@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Next.js build output
+.next/
+out/
+
+# Generic build output
+dist/
+
+# Vercel
+.vercel/
+
+# Environment files (drizzle/ migrations are intentionally NOT ignored)
+.env
+.env.local
+.env.*.local
+
+# OS / editor
+.DS_Store
+
+# Logs
+*.log
+
+# Test / tooling caches
+coverage/
+.turbo/
+.swc/
+.drizzle-cache/
