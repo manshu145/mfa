@@ -5,11 +5,12 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { formatINR } from "@/lib/utils";
+import { getCurrentUser } from "@/lib/auth";
+import { PRO_PRICES } from "@/lib/stripe/plans";
 
-/**
- * Pricing page. Numbers are placeholders — wire up to Stripe in the billing step.
- */
 export const metadata = { title: "Pricing" };
+// Authed users see a "Manage in Settings" CTA; we need fresh auth state.
+export const dynamic = "force-dynamic";
 
 const FREE_FEATURES = [
   "1 active study plan",
@@ -29,7 +30,11 @@ const PRO_FEATURES = [
   "Priority email support",
 ];
 
-export default function PricingPage() {
+export default async function PricingPage() {
+  // Authed users get routed to billing; new users go to signup.
+  const user = await getCurrentUser();
+  const proHref = user ? "/settings/billing" : "/signup?next=/settings/billing";
+
   return (
     <div className="mx-auto max-w-6xl px-4 py-20 sm:px-6 lg:px-8">
       <div className="mx-auto max-w-2xl text-center">
@@ -45,7 +50,6 @@ export default function PricingPage() {
       </div>
 
       <div className="mx-auto mt-14 grid max-w-4xl gap-6 md:grid-cols-2">
-        {/* Free */}
         <Card className="flex flex-col">
           <CardContent className="flex flex-1 flex-col p-8">
             <div>
@@ -68,13 +72,14 @@ export default function PricingPage() {
             </ul>
             <div className="mt-auto pt-8">
               <Button asChild variant="outline" className="w-full">
-                <Link href="/signup">Get started</Link>
+                <Link href={user ? "/dashboard" : "/signup"}>
+                  {user ? "Open dashboard" : "Get started"}
+                </Link>
               </Button>
             </div>
           </CardContent>
         </Card>
 
-        {/* Pro */}
         <Card className="relative flex flex-col border-primary/40 shadow-lg">
           <Badge className="absolute -top-3 left-1/2 -translate-x-1/2">Most popular</Badge>
           <CardContent className="flex flex-1 flex-col p-8">
@@ -85,11 +90,13 @@ export default function PricingPage() {
               </p>
             </div>
             <div className="mt-6">
-              <span className="text-4xl font-semibold tracking-tight">{formatINR(499)}</span>
+              <span className="text-4xl font-semibold tracking-tight">
+                {formatINR(PRO_PRICES.monthly.amount)}
+              </span>
               <span className="ml-1 text-sm text-muted-foreground">/ month</span>
             </div>
             <p className="mt-1 text-xs text-muted-foreground">
-              or {formatINR(3999)}/year — save 33%
+              or {formatINR(PRO_PRICES.yearly.amount)}/year — save 33%
             </p>
             <ul className="mt-8 space-y-3 text-sm">
               {PRO_FEATURES.map((feature) => (
@@ -101,7 +108,9 @@ export default function PricingPage() {
             </ul>
             <div className="mt-auto pt-8">
               <Button asChild className="w-full">
-                <Link href="/signup">Start free, upgrade anytime</Link>
+                <Link href={proHref}>
+                  {user ? "Upgrade to Pro" : "Start free, upgrade anytime"}
+                </Link>
               </Button>
             </div>
           </CardContent>
