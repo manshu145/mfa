@@ -104,11 +104,11 @@ which is documented as a follow-up + two nit items below).
 
 New test files:
 
-- `tests/profiles.test.ts` (4) — upsertProfile coalesce semantics
-- `tests/redirect.test.ts` (9) — open-redirect parser allow-list
-- `tests/team-actions.test.ts` (13) — rank-vs-target + last-owner
-- `tests/audio-mime.test.ts` (8) — empty-MIME fall-open closed
-- `tests/action-items.test.ts` (5) — replace-on-retry preserves linked rows
+- `tests/profiles.test.ts` (4): upsertProfile coalesce semantics
+- `tests/redirect.test.ts` (9): open-redirect parser allow-list
+- `tests/team-actions.test.ts` (13): rank-vs-target + last-owner
+- `tests/audio-mime.test.ts` (8): empty-MIME fall-open closed
+- `tests/action-items.test.ts` (5): replace-on-retry preserves linked rows
 
 New tests added to existing files:
 
@@ -120,10 +120,10 @@ New tests added to existing files:
 
 ### Migrations added
 
-- `drizzle/0002_great_korvac.sql` — partial unique on
+- `drizzle/0002_great_korvac.sql`: partial unique on
   `invites(org_id, email) WHERE status='pending'`, plus
   `invites_org_id_idx` and `invites_status_idx`.
-- `drizzle/0003_parched_doomsday.sql` — composite b-tree indexes for
+- `drizzle/0003_parched_doomsday.sql`: composite b-tree indexes for
   every org-scoped read path, FK reverse-lookup indexes, the HNSW
   index on `knowledge_chunks.embedding` (`vector_cosine_ops`), and
   the GIN index on `to_tsvector('english', content)`. The HNSW and

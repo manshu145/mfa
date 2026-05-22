@@ -154,7 +154,7 @@ export async function POST(req: NextRequest) {
   }));
 
   // Provider pre-flight: streamText() does not throw synchronously for
-  // typical provider errors (5xx, 401, 429, timeouts) — the SDK writes
+  // typical provider errors (5xx, 401, 429, timeouts); the SDK writes
   // those into the data stream and then closes it, so a try/catch around
   // the stream call cannot drive the OpenAI -> Anthropic -> Groq fallback
   // chain. We therefore short-circuit on missing API keys here (the
