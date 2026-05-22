@@ -1,7 +1,6 @@
 import Link from 'next/link';
 import {
   ArrowRight,
-  CalendarDays,
   CheckSquare,
   FolderKanban,
   Mic,
@@ -11,6 +10,14 @@ import {
 
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { DailySummaryCard } from '@/components/dashboard/daily-summary-card';
+import { getDailySummary } from '@/src/db/queries/daily-summaries';
+import { getProfile } from '@/src/db/queries/profiles';
+import { formatLocalDate } from '@/src/lib/insights/daily';
+import { getActiveOrgId } from '@/src/lib/auth/active-org';
+import { requireSessionUser } from '@/src/lib/auth/session';
+
+export const dynamic = 'force-dynamic';
 
 const FEATURE_CARDS = [
   {
@@ -43,12 +50,6 @@ const FEATURE_CARDS = [
     href: '/team',
     icon: Users,
   },
-  {
-    title: 'Daily summary',
-    description: 'A personal digest will appear here once Memora has data to summarise.',
-    href: '/dashboard',
-    icon: CalendarDays,
-  },
 ];
 
 const CHECKLIST = [
@@ -58,15 +59,53 @@ const CHECKLIST = [
   { label: 'Invite a teammate', href: '/team' },
 ];
 
-export default function DashboardPage() {
+export default async function DashboardPage() {
+  const user = await requireSessionUser();
+  let orgId: string | null = null;
+  try {
+    orgId = await getActiveOrgId(user.id);
+  } catch {
+    orgId = null;
+  }
+
+  let date = formatLocalDate(new Date(), 'UTC');
+  let summary: { summary: string | null; highlights: { type: string; text: string }[] } = {
+    summary: null,
+    highlights: [],
+  };
+  if (orgId) {
+    try {
+      const profile = await getProfile(user.id);
+      date = formatLocalDate(new Date(), profile?.timezone ?? 'UTC');
+      const row = await getDailySummary(orgId, user.id, date);
+      if (row) {
+        summary = {
+          summary: row.summary,
+          highlights: Array.isArray(row.highlights)
+            ? (row.highlights as { type: string; text: string }[])
+            : [],
+        };
+      }
+    } catch {
+      // best-effort; surface UI without summary
+    }
+  }
+
   return (
     <div className="mx-auto max-w-6xl space-y-10">
       <header className="space-y-2">
         <h1 className="text-3xl font-semibold tracking-tight">Welcome to Memora</h1>
         <p className="text-muted-foreground">
-          Your second brain is empty. Pick a feature below to start adding context.
+          Your second brain at a glance. Pick up where you left off, or generate today&apos;s
+          summary.
         </p>
       </header>
+
+      <DailySummaryCard
+        date={date}
+        summary={summary.summary}
+        highlights={summary.highlights}
+      />
 
       <section aria-labelledby="getting-started">
         <Card>

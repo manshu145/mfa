@@ -311,3 +311,176 @@ components under `components/knowledge/*`, the meeting-pipeline hook in
   's request times out behind a load balancer. Move to a queue (e.g.
   Trigger.dev, Inngest, or a Supabase Edge Function) and have the
   detail page poll a status endpoint.
+
+
+## FEAT-005 Tasks/Projects + Daily Summary + Collaboration (review)
+
+### Bugs (potential)
+
+- The dashboard summary card reads the `daily_summaries` row using
+  the user's IANA timezone derived from the profile, but the cron
+  job runs once at 13:00 UTC. A user whose timezone is far west of
+  UTC may see "today" flip before the cron has run for that user, so
+  the dashboard will show yesterday's row until they click Generate.
+  The current behaviour is correct (we never invent data) but the
+  UX could surface a "summary not generated yet" hint with the
+  expected refresh time.
+- `prioritizeTasksForOrg` clamps the AI score to 0..100 inside
+  `applyAiPriority` but does NOT clamp the heuristic. The heuristic
+  is internally bounded but a future contributor adding a new bonus
+  could regress the contract; the integer rounding to two decimals
+  in `applyAiPriority` masks the bug.
+- `acceptInvite` matches on `invites.token` only. If a malicious user
+  knows the token they can accept the invite as themselves and join
+  the org. The token is 256-bit random so brute force is infeasible,
+  but logs that include the URL (proxies, server access logs, browser
+  history sync) leak it. Rotating tokens after first acceptance is
+  not implemented.
+- The cron route iterates `organization_members` in a single
+  unpaginated select. For large tenants (>10k members) the in-memory
+  array can pressure the function memory limit. We process serially,
+  not in parallel, so total wall-clock time also grows linearly.
+- The onboarding form trusts the client-supplied IANA timezone string.
+  We validate length but not format; an invalid value would only
+  surface the next time we format a date. Server-side validation
+  against `Intl.supportedValuesOf('timeZone')` would be safer.
+- `addDependency` runs the cycle check and the insert in two
+  separate statements without a transaction. Two concurrent invocations
+  could both pass the cycle check and then jointly create one. Wrapping
+  in a SERIALIZABLE transaction fixes this.
+
+### Edge cases
+
+- A user accepts an invite whose target org has been deleted between
+  invite creation and acceptance. The membership insert fails the FK
+  constraint; we surface a generic "Could not accept the invite"
+  toast. Detecting and showing "this workspace no longer exists" would
+  be friendlier.
+- An invite for `Foo@Example.com` and a separate one for
+  `foo@example.com` are normalised to the same key by
+  `normaliseEmail`, but the unique constraint on `(orgId, email)` is
+  applied only to the post-normalisation column. If a buggy caller
+  ever inserts a non-lowercase value we would have two rows for the
+  same logical email.
+- The kanban board re-renders the entire column on every status
+  change because the underlying RSC page revalidates; this is fine
+  for small projects but flickers with hundreds of tasks.
+- Daily summary timezone uses the profile's `timezone`. If the user
+  has no profile row yet (race between auth and onboarding), we fall
+  back to UTC and the summary date label can disagree with the user's
+  wall clock.
+- A task with a `dueDate` exactly at midnight in a different timezone
+  may flip "overdue" between two cron runs depending on truncation.
+- AI prioritisation may return fewer items than requested when the
+  prompt context exceeds the model window. We backfill with the
+  heuristic so every task gets a score, but the response source is
+  reported as `ai` even though some tasks were heuristic-scored.
+
+### Security considerations
+
+- **Invite token security and expiration**: Tokens are 32 random
+  bytes (`crypto.randomBytes(32).toString('hex')`), 256 bits of
+  entropy, single-use logically (status flips to `accepted`), and
+  `expiresAt` defaults to 7 days. The accept endpoint compares with
+  database equality (constant time on small datasets) but the cron
+  secret comparison uses an explicit timing-safe equality. Tokens
+  are NEVER logged on the server; do not include them in error
+  payloads.
+- **Race conditions on accepting an invite twice**: `acceptInvite`
+  inserts into `organization_members` using `onConflictDoNothing` on
+  the composite primary key `(orgId, userId)`, so two concurrent
+  accepts collapse to one row. The `invites` row update uses
+  `coalesce(acceptedAt, now())` so the original timestamp is
+  preserved. The `tests/invites.test.ts > is idempotent` test pins
+  this behaviour.
+- **Onboarding skip prevention**: The `(app)` layout calls
+  `hasAnyMembership(userId)` on every request and redirects to
+  `/onboarding` when the user has zero memberships. The onboarding
+  page itself short-circuits to `/dashboard` if the user already
+  has membership (e.g. accepted an invite in another tab). The
+  onboarding action then re-checks before inserting. There is still a
+  TOCTOU window between the layout check and the route render; it is
+  benign because the worst case is an extra round-trip.
+- **AI prioritisation gaming/feedback loops**: The system prompt
+  pins the response to `{ranked: [...]}` and we Zod-validate every
+  field, so a malicious task description containing a fake JSON
+  blob cannot inject scores for tasks outside the requested scope.
+  We never echo `aiPriorityReason` into a subsequent prompt to avoid
+  reinforcement; future "explain why" features must re-derive
+  context from raw fields.
+- **RLS vs application-layer enforcement**: Defence in depth. Every
+  query builder method scopes by `orgId` (greppable in `src/db/queries/*`)
+  and every server action calls `assertCanAccessOrg` /
+  `assertCanAction` before mutating. The deployment runbook (FEAT-006)
+  enables Postgres RLS on every table so a bug in the application layer
+  cannot leak data across tenants.
+- **Daily summary timezone correctness**: We honour the user's
+  profile `timezone` (IANA, default `UTC`) and use
+  `Intl.DateTimeFormat('en-CA', { timeZone })` to produce the
+  YYYY-MM-DD key. The cron runs once at 13:00 UTC, which lands
+  before midnight in every populated timezone east of UTC-11,
+  ensuring the summary is "for today" everywhere except a small
+  range of Pacific TZs. Documented in `src/lib/insights/daily.ts`.
+- **Cron secret rotation**: `CRON_SECRET` is read from env on every
+  request; rotation just requires updating Vercel and Supabase env
+  vars and triggering a redeploy. We do NOT cache the value in
+  module scope. The bearer comparison is timing-safe.
+- **Invite link in URL**: GET requests log full URLs in many proxies;
+  we put the token in the path which mitigates browser referrer
+  leakage on form submission but not log leakage. A future hardening
+  is to expire after first viewing or move to a POST-only accept.
+
+### UX issues
+
+- The kanban board has click-to-move buttons rather than drag-and-drop
+  because @dnd-kit pulls in extra runtime weight; this is documented
+  as a v1 limitation.
+- The onboarding form auto-detects the browser's timezone via
+  `Intl.DateTimeFormat().resolvedOptions().timeZone`, but on SSR the
+  default is the server's TZ until hydration. Users on the first
+  paint see "UTC" for a beat.
+- Invite copy-link UX shows the URL inside a `<code>` block but does
+  not auto-copy. A future pass adds a copy button + temporary
+  toast.
+- The "AI prioritise" button has no per-task progress indicator.
+  Large orgs with hundreds of tasks see a spinner for >10s with no
+  intermediate signal.
+- The team page shows accepted invites as historical rows alongside
+  pending ones; this is informative but clutters the list once a
+  workspace has been around for a while. A "show history" toggle
+  would help.
+
+### Improvements / follow-ups
+
+- **Invite token security and expiration**: rotate the token on
+  every resend, support one-time tokens (delete on accept) instead
+  of marking-as-accepted, add a "view link" action that requires
+  re-auth.
+- **Race conditions on accepting an invite twice**: wrap
+  `acceptInvite` in a single SERIALIZABLE transaction so the
+  membership insert and the invite-status flip cannot interleave
+  with another acceptor.
+- **Onboarding skip prevention**: enforce the onboarding gate at
+  middleware level (Next.js `middleware.ts`) so it cannot be bypassed
+  by directly navigating to a sub-route that forgets to check.
+- **AI prioritisation gaming/feedback loops**: persist the prompt
+  hash alongside the score so a future audit can flag scores that
+  drift suspiciously between runs without a corresponding task edit.
+- **RLS vs application-layer enforcement**: ship the actual RLS
+  policies as a SQL file in `drizzle/policies/` and run them in CI
+  against an ephemeral Postgres so they do not bit-rot.
+- **Daily summary timezone correctness**: schedule the cron per
+  timezone bucket (UTC-12 .. UTC+14) instead of a single 13:00 UTC
+  run, so each user gets their digest at a sensible local time.
+- **Cron secret rotation**: support two valid secrets at once
+  (`CRON_SECRET` + `CRON_SECRET_NEXT`) so rotation is zero-downtime.
+- Move the AI prioritiser to a background worker (Inngest / QStash)
+  with idempotency keys so a rate-limit hit retries without the
+  user re-clicking.
+- Add organisation-level "goals" and inject them into the
+  prioritisation prompt; right now we accept a `goals` array but no
+  UI sets it.
+- Replace the local `lower()`-on-text email column with the
+  `citext` extension once we are sure the Supabase environment
+  enables it; this would let the unique constraint enforce
+  case-insensitivity at the database layer.

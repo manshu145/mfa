@@ -65,6 +65,7 @@ export const knowledgeDocStatusEnum = pgEnum('knowledge_doc_status', [
 export const projectStatusEnum = pgEnum('project_status', ['active', 'archived']);
 export const taskStatusEnum = pgEnum('task_status', ['todo', 'in_progress', 'blocked', 'done']);
 export const taskPriorityEnum = pgEnum('task_priority', ['low', 'medium', 'high', 'urgent']);
+export const inviteStatusEnum = pgEnum('invite_status', ['pending', 'accepted', 'revoked']);
 
 /* -------------------------------------------------------------------------- */
 /* Profiles                                                                    */
@@ -315,6 +316,49 @@ export const auditLog = pgTable('audit_log', {
 });
 
 /* -------------------------------------------------------------------------- */
+/* Invites                                                                     */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Pending invitations issued by org owners/admins. The opaque `token` is the
+ * value embedded in the invite link (`/invite/[token]`); we never put the row
+ * id in the URL because the token rotates if the invite is re-issued.
+ *
+ * `email` uses lower(text) at the application layer rather than the citext
+ * extension so we keep migrations vanilla Postgres. We always normalise the
+ * email to lower-case before insert and lookup.
+ *
+ * Composite unique on (orgId, lower(email)) is also enforced at the
+ * application layer to prevent two concurrent pending invites for the same
+ * email in the same org. Drizzle does not support functional unique indexes
+ * directly, so we add a partial unique on (orgId, email) and rely on the
+ * caller normalising to lower-case.
+ */
+export const invites = pgTable(
+  'invites',
+  {
+    id: uuid('id')
+      .primaryKey()
+      .default(sql`gen_random_uuid()`),
+    orgId: uuid('org_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    email: text('email').notNull(),
+    role: orgRoleEnum('role').notNull().default('member'),
+    token: text('token').notNull().unique(),
+    invitedBy: uuid('invited_by').references(() => profiles.id, { onDelete: 'set null' }),
+    status: inviteStatusEnum('status').notNull().default('pending'),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    acceptedAt: timestamp('accepted_at', { withTimezone: true }),
+    acceptedBy: uuid('accepted_by').references(() => profiles.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => ({
+    orgEmailUnique: unique('invites_org_email_key').on(t.orgId, t.email),
+  }),
+);
+
+/* -------------------------------------------------------------------------- */
 /* Relations                                                                   */
 /* -------------------------------------------------------------------------- */
 
@@ -427,4 +471,10 @@ export const dailySummariesRelations = relations(dailySummaries, ({ one }) => ({
 export const auditLogRelations = relations(auditLog, ({ one }) => ({
   organization: one(organizations, { fields: [auditLog.orgId], references: [organizations.id] }),
   user: one(profiles, { fields: [auditLog.userId], references: [profiles.id] }),
+}));
+
+export const invitesRelations = relations(invites, ({ one }) => ({
+  organization: one(organizations, { fields: [invites.orgId], references: [organizations.id] }),
+  inviter: one(profiles, { fields: [invites.invitedBy], references: [profiles.id] }),
+  acceptor: one(profiles, { fields: [invites.acceptedBy], references: [profiles.id] }),
 }));

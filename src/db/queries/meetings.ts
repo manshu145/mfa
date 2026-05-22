@@ -84,6 +84,16 @@ export async function listMeetings(orgId: string, opts: ListMeetingsOpts = {}) {
   return { rows, page, pageSize, total: Number(count ?? 0) };
 }
 
+export async function listMeetingsSince(orgId: string, since: Date) {
+  const db = getDb();
+  return db
+    .select()
+    .from(meetings)
+    .where(and(eq(meetings.orgId, orgId), sql`${meetings.createdAt} >= ${since}`))
+    .orderBy(desc(meetings.createdAt))
+    .limit(50);
+}
+
 export async function updateMeetingStatus(
   orgId: string,
   id: string,

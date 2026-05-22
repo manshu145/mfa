@@ -6,7 +6,8 @@ import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
 
 import { getDb } from '@/src/db';
-import { actionItems as actionItemsTable, meetings as meetingsTable, tasks } from '@/src/db/schema';
+import { actionItems as actionItemsTable, meetings as meetingsTable } from '@/src/db/schema';
+import { createTask } from '@/src/db/queries/tasks';
 import { getActiveOrgId } from '@/src/lib/auth/active-org';
 import { assertCanAccessOrg, PermissionError } from '@/src/lib/auth/permissions';
 import { requireSessionUser } from '@/src/lib/auth/session';
@@ -263,18 +264,16 @@ export async function linkActionItemToTaskAction(
       .limit(1);
     if (!item) return { error: 'Action item not found.' };
 
-    const [task] = await db
-      .insert(tasks)
-      .values({
-        orgId: actor.orgId,
-        createdBy: actor.userId,
-        title: item.title,
-        description: item.description ?? null,
-        dueDate: item.dueDate ?? null,
-        status: 'todo',
-        priority: 'medium',
-      })
-      .returning();
+    const task = await createTask({
+      orgId: actor.orgId,
+      createdBy: actor.userId,
+      title: item.title,
+      description: item.description ?? null,
+      assigneeId: item.assigneeId ?? null,
+      dueDate: item.dueDate ?? null,
+      status: 'todo',
+      priority: 'medium',
+    });
     if (task) {
       await linkActionItemToTask(actor.orgId, item.id, task.id);
     }
